@@ -20,9 +20,10 @@ The scoring workflow uses Qlib's `Alpha158` data handler and a LightGBM model to
 - `QLIB_DATA_PATH` (default: `~/.qlib/qlib_data/cn_data`): Path to your Qlib data provider.
 - `QLIB_REGION` (default: `CN`): Region passed to `qlib.init` (`CN` or `US`).
 - `QLIB_SYMBOLS` (default: `AAPL,MSFT,GOOG`): Universe of tickers.
-- `QLIB_START_DATE` (default: `2010-01-01`): Start date for the dataset.
-- `QLIB_END_DATE` (default: `2020-12-31`): End date for the dataset and test segment.
-- `QLIB_TRAIN_END_DATE` (default: `2018-12-31`): Train/validation split boundary.
+- `QLIB_START_DATE` (default: today − 5 years): Start date for the dataset.
+- `QLIB_END_DATE` (default: today): End date for the dataset and test segment.
+- `QLIB_TRAIN_END_DATE` (default: unset): Train/validation split boundary. When unset, disjoint train/valid/test segments are computed as 80/10/10 of the available trading days.
+- `QLIB_VALID_END_DATE` (default: unset): Validation/test split boundary. When unset, computed proportionally.
 - `QLIB_CACHE_DIR` (default: `/tmp/qlib_cache`): Local cache for expression and dataset caches.
 
 ### Running locally

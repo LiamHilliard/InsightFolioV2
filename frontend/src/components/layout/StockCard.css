@@ -21,10 +21,60 @@
   justify-content: space-between;
 }
 
+.stock-card__symbol-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .stock-card__symbol {
   margin: 0;
   font-size: 1.4rem;
   letter-spacing: 0.5px;
+}
+
+.stock-card__badge {
+  font-size: 0.65rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  border-radius: 8px;
+  padding: 2px 8px;
+  background-color: rgba(33, 34, 39, 0.08);
+  color: rgba(33, 34, 39, 0.7);
+  white-space: nowrap;
+}
+
+.stock-card__badge--etf {
+  background-color: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+
+.stock-card__badge--bond {
+  background-color: rgba(124, 58, 237, 0.12);
+  color: #6d28d9;
+}
+
+.stock-card__badge--reit {
+  background-color: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
+.stock-card__badge--commodity {
+  background-color: rgba(180, 83, 9, 0.12);
+  color: #92400e;
+}
+
+.stock-card__badge--crypto {
+  background-color: rgba(13, 148, 136, 0.12);
+  color: #0f766e;
+}
+
+.stock-card__class-stat {
+  margin: 4px 0 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: rgba(33, 34, 39, 0.55);
 }
 
 .stock-card__company {
@@ -95,4 +145,60 @@
 
 .stock-card__change-value--down {
   color: #d64545;
+}
+
+.stock-card__header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.stock-card__watch {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: none;
+  padding: 4px;
+  cursor: pointer;
+  color: rgba(33, 34, 39, 0.35);
+  border-radius: 8px;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.stock-card__watch:hover {
+  color: #b8860b;
+  background-color: rgba(184, 134, 11, 0.08);
+}
+
+.stock-card__watch--active {
+  color: #b8860b;
+}
+
+.stock-card__watch--active .stock-card__watch-icon {
+  fill: #b8860b;
+}
+
+.stock-card__watch-icon {
+  width: 20px;
+  height: 20px;
+}
+
+.stock-card__score {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.stock-card__score-rank {
+  background-color: rgba(32, 111, 39, 0.12);
+  color: #206f27;
+  border-radius: 8px;
+  padding: 2px 8px;
+}
+
+.stock-card__score-value {
+  color: rgba(33, 34, 39, 0.6);
 }

@@ -4,7 +4,7 @@ import PrimaryButton from '../../components/form/PrimaryButton';
 import styles from './LoginForm.module.css';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
-import axios from 'axios';
+import { useState } from 'react';
 
 type LoginValues = {
   username: string;
@@ -19,39 +19,17 @@ const LoginForm = () => {
   } = useForm<LoginValues>();
 
   const navigate = useNavigate();
-  const { setUserData } = useAuth();
+  const { login } = useAuth();
+  const [loginError, setLoginError] = useState('');
 
   const onSubmit = async (values: LoginValues) => {
     try {
-      const response = await axios.post('http://127.0.0.1:5001/login', {
-        username: values.username || undefined,
-        password: values.password
-      });
-
-      console.log('Login success:', response.data);
-      
-      // Store JWT token
-      const token = response.data.token || response.data.access_token;
-      if (token) {
-        localStorage.setItem('token', token);
-      }
-      
-      // Update auth context with user data
-      if (response.data.user) {
-        const user = {
-          id: response.data.user.user_id,
-          email: response.data.user.email,
-          username: response.data.user.username
-        };
-        
-        // Update AuthContext state - this is crucial!
-        setUserData(user);
-      }
-      
-      // Navigate to dashboard
+      setLoginError('');
+      await login(values.username, values.password);
       navigate('/dashboard');
-    } catch (error) {
-      console.error('Login failed:', error);
+    } catch (error: any) {
+      const message = error.response?.data?.error || 'Login failed. Please try again.';
+      setLoginError(message);
     }
   };
 
@@ -82,6 +60,10 @@ const LoginForm = () => {
           required: 'This field is mandatory',
         })}
       />
+
+      {loginError && (
+        <p style={{ color: '#d64545', margin: '0.5rem 0 0', fontSize: '0.875rem' }}>{loginError}</p>
+      )}
 
       <PrimaryButton type="submit" style={{ marginTop: '1.5rem' }} disabled={isSubmitting}>
         {isSubmitting ? 'Logging in...' : 'Log In'}

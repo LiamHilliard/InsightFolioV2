@@ -1,20 +1,20 @@
 from flask import Blueprint, request, jsonify, current_app
 from sqlalchemy import select, func
 from . import db, jwt
-from .models import User, Stock, Account, Holding, Transaction, Score, MarketData
-from .mongo_models import Stock as MongoStock, MarketData as MongoMarketData
-from flask_jwt_extended import create_access_token, jwt_required, get_jwt_identity
-from .services import upsert_user, upsert_stock, add_transaction, search_stocks, process_transaction, create_market_data_from_yahoo, calculate_portfolio_history
+from .models import User, Stock, Account, Holding, Transaction, Score, MarketData, Watchlist
+from flask_jwt_extended import create_access_token, create_refresh_token, jwt_required, get_jwt_identity
+from .services import upsert_user, upsert_stock, add_transaction, search_stocks, process_transaction, calculate_portfolio_history, get_recommendations, RISK_LEVELS, TIME_HORIZONS
+from .ingestion import run_ingestion, run_update, AssetClass, app_db_path
 from .seed import seed_database
 import yfinance as yf
+from dataclasses import replace
 from datetime import datetime, timezone
-from .scoring import QlibConfig, load_config_from_env, run_scoring_workflow
 import os
 
 
 routes_bp = Blueprint('routes', __name__)
 
-from app.services import run_daily_job  # import the function from step 1
+from .services import run_daily_job
 
 cron_bp = Blueprint("cron", __name__)  # separate blueprint for cron routes
 
@@ -50,37 +50,25 @@ def login():
     ).first()
     
     if user and user.check_password(data['password']):
-        token = create_access_token(identity=str(user.user_id))
-        
+        identity = str(user.user_id)
+        access_token = create_access_token(identity=identity)
+        refresh_token = create_refresh_token(identity=identity)
+
         # Get account balance
         account = Account.query.filter_by(user_id=user.user_id).first()
-        
-        # Calculate total holdings value (using MySQL Stock table as fallback)
+
+        # Calculate total holdings value
         holdings = Holding.query.filter(Holding.user_id == user.user_id).all()
         total_holdings_value = 0.0
-        
+
         for holding in holdings:
-            stock_price = None
-            
-            # Try MongoDB first
-            try:
-                mongo_stock = MongoStock.objects(stock_id=holding.stock_id).first()
-                if mongo_stock and mongo_stock.price:
-                    stock_price = float(mongo_stock.price)
-            except Exception:
-                pass  # MongoDB failed, will try MySQL below
-            
-            # Fallback to MySQL if MongoDB didn't return a price
-            if stock_price is None:
-                sql_stock = Stock.query.get(holding.stock_id)
-                if sql_stock and sql_stock.price:
-                    stock_price = float(sql_stock.price)
-            
-            if stock_price:
-                total_holdings_value += stock_price * holding.quantity
-        
+            stock = db.session.get(Stock, holding.stock_id)
+            if stock and stock.price:
+                total_holdings_value += float(stock.price) * holding.quantity
+
         return jsonify({
-            'token': token,
+            'token': access_token,
+            'refresh_token': refresh_token,
             'user': {
                 'user_id': user.user_id,
                 'username': user.username,
@@ -92,21 +80,115 @@ def login():
     return jsonify({'error': 'Invalid credentials'}), 401
 
 
+@routes_bp.route('/refresh', methods=['POST'])
+@jwt_required(refresh=True)
+def refresh():
+    identity = get_jwt_identity()
+    access_token = create_access_token(identity=identity)
+    return jsonify({'token': access_token}), 200
+
+
 @routes_bp.route('/score', methods=['POST'])
 def score():
+    """
+    Run the ML scoring workflow and save predictions to the Score table.
+
+    Runs one workflow per asset class (Alpha158 features are normalized
+    cross-sectionally, so bonds must not be ranked against equities); each
+    class gets its own train/valid/test split and ensemble. Passing explicit
+    symbols via {"config": {"symbols": [...]}} skips the per-class split and
+    scores that universe in a single run.
+    """
+    try:
+        from .scoring import QlibConfig, load_config_from_env, run_scoring_workflow
+    except ImportError:
+        return jsonify({'error': 'Scoring module not available (pyqlib not installed)'}), 501
+
     payload = request.get_json(silent=True) or {}
     overrides = payload.get('config') if isinstance(payload, dict) else {}
+    models = payload.get('models') if isinstance(payload, dict) else None
     config: QlibConfig = load_config_from_env(overrides)
 
-    try:
-        response = run_scoring_workflow(config)
-    except Exception as exc:  # pragma: no cover - defensive guard
-        # Log server-side and return a useful error message to the client
-        current_app.logger.exception("Scoring workflow failed")
-        message = str(exc) or f"{exc.__class__.__name__} occurred"
-        return jsonify({'error': message}), 500
+    symbol_map = {
+        s.symbol: s for s in db.session.execute(select(Stock)).scalars().all()
+    }
 
-    return jsonify(response), 200
+    if config.symbols:
+        class_universe = {"custom": list(config.symbols)}
+    else:
+        class_universe = {}
+        for s in symbol_map.values():
+            class_universe.setdefault(s.asset_class or "equity", []).append(s.symbol)
+
+    def _save_scores(results, model_name, train_start, train_end):
+        # Keep only the most recent score per symbol
+        latest_by_symbol: dict = {}
+        for r in results:
+            sym = r["symbol"]
+            if sym not in latest_by_symbol or r["timestamp"] > latest_by_symbol[sym]["timestamp"]:
+                latest_by_symbol[sym] = r
+        count = 0
+        for sym, r in latest_by_symbol.items():
+            stock = symbol_map.get(sym)
+            if not stock or r["score"] != r["score"]:  # skip unknown symbols and NaN scores
+                continue
+            db.session.add(Score(
+                stock_id=stock.stock_id,
+                price=float(stock.price or 0),
+                quantity=stock.quantity,
+                growth=r["score"],
+                model_name=model_name,
+                train_start=train_start,
+                train_end=train_end,
+            ))
+            count += 1
+        return count
+
+    class_reports = {}
+    class_errors = {}
+    saved = 0
+    for asset_class, symbols in sorted(class_universe.items()):
+        cls_config = replace(config, symbols=sorted(symbols))
+        try:
+            response = run_scoring_workflow(cls_config, models=models)
+        except Exception as exc:
+            current_app.logger.exception("Scoring workflow failed for asset class %s", asset_class)
+            class_errors[asset_class] = str(exc) or exc.__class__.__name__
+            continue
+
+        for name, report in response["models"].items():
+            if report.get("status") == "ok":
+                current_app.logger.info(
+                    "[%s] model %s validation metrics: %s",
+                    asset_class, name, report["validation"])
+            else:
+                current_app.logger.warning(
+                    "[%s] model %s %s: %s",
+                    asset_class, name, report["status"], report.get("reason"))
+
+        train_start_str, train_end_str = response["segments"]["train"]
+        train_start = datetime.strptime(train_start_str, "%Y-%m-%d").date()
+        train_end = datetime.strptime(train_end_str, "%Y-%m-%d").date()
+
+        for name, report in response["models"].items():
+            if report.get("status") == "ok":
+                saved += _save_scores(report["results"], name, train_start, train_end)
+        saved += _save_scores(response["ensemble"]["results"], "ensemble",
+                              train_start, train_end)
+        class_reports[asset_class] = response
+
+    if not class_reports:
+        return jsonify({
+            'error': 'Scoring failed for every asset class',
+            'details': class_errors,
+        }), 500
+
+    db.session.commit()
+    return jsonify({
+        'asset_classes': class_reports,
+        'errors': class_errors,
+        'saved_to_db': saved,
+    }), 200
 
 
 @routes_bp.route('/users', methods=['POST'])
@@ -116,7 +198,6 @@ def create_or_update_user():
         username=data["username"],
         email=data["email"],
         password_plain=data["password"],
-        balance=data.get("balance", 0.0),
         risk_averse=data.get("risk_averse", "no"),
     )
     db.session.commit()
@@ -133,6 +214,11 @@ def create_or_update_stock():
         country=data.get("country"),
         price=data.get("price", 0.0),
         quantity=data.get("quantity", 0),
+        asset_class=data.get("asset_class", "equity"),
+        expense_ratio=data.get("expense_ratio"),
+        yield_pct=data.get("yield_pct"),
+        duration=data.get("duration"),
+        category=data.get("category"),
     )
     db.session.commit()
     return jsonify({"stock_id": s.stock_id}), 201
@@ -229,9 +315,8 @@ def get_user_transactions():
     
     transactions_data = []
     for transaction in transactions:
-        # Fetch stock data from MongoDB
-        stock = MongoStock.objects(stock_id=transaction.stock_id).first()
-        
+        stock = db.session.get(Stock, transaction.stock_id)
+
         transactions_data.append({
             'transaction_id': transaction.transaction_id,
             'user_id': transaction.user_id,
@@ -243,7 +328,7 @@ def get_user_transactions():
             'price': float(transaction.price_transac),
             'date': transaction.date_transac.isoformat() if transaction.date_transac else None
         })
-    
+
     return jsonify(transactions_data), 200
 
 
@@ -252,18 +337,17 @@ def get_user_transactions():
 def get_transaction(transaction_id):
     """Get a specific transaction for the authenticated user"""
     user_id = get_jwt_identity()
-    
+
     transaction = Transaction.query.filter_by(
         transaction_id=transaction_id,
         user_id=user_id
     ).first()
-    
+
     if not transaction:
         return jsonify({'error': 'Transaction not found'}), 404
-    
-    # Fetch stock data from MongoDB
-    stock = MongoStock.objects(stock_id=transaction.stock_id).first()
-    
+
+    stock = db.session.get(Stock, transaction.stock_id)
+
     return jsonify({
         'transaction_id': transaction.transaction_id,
         'user_id': transaction.user_id,
@@ -286,6 +370,7 @@ def popular_stocks():
     """
     Return the top popular stocks ranked by turnover (price_transac * quantity_transac).
     Falls back to highest-priced stocks when no turnover data exists.
+    Optional ?asset_class= filter (comma-separated, e.g. "etf" or "reit,commodity,crypto").
     """
     try:
         limit = int(request.args.get("limit", 6))
@@ -295,6 +380,8 @@ def popular_stocks():
     if limit == 0:
         return jsonify([]), 200
 
+    asset_classes = _parse_asset_class_arg()
+
     turnover_expr = func.sum(Transaction.price_transac * Transaction.quantity_transac)
     popular_query = (
         select(Stock, turnover_expr.label("turnover"))
@@ -303,51 +390,28 @@ def popular_stocks():
         .order_by(turnover_expr.desc())
         .limit(limit)
     )
+    if asset_classes:
+        popular_query = popular_query.where(Stock.asset_class.in_(asset_classes))
 
     rows = db.session.execute(popular_query).all()
-    growth_map = _get_growth_map([s.stock_id for s, _ in rows])
+    change_map = _get_day_change_map([s.symbol for s, _ in rows])
     response = []
     for stock, turnover in rows:
-        change_pct = growth_map.get(stock.stock_id, 0.0)
-        change_abs = float(stock.price or 0) * (change_pct / 100.0) if change_pct else 0.0
-        response.append({
-            'stock_id': stock.stock_id,
-            'symbol': stock.symbol,
-            'company': stock.company,
-            'sector': stock.sector,
-            'sub_sector': stock.sub_sector,
-            'country': stock.country,
-            'price': float(stock.price or 0),
-            'quantity': stock.quantity,
-            'last_updated': stock.last_updated.isoformat() if stock.last_updated else None,
-            'turnover': float(turnover or 0),
-            'change': change_abs,
-            'change_pct': change_pct,
-        })
+        entry = _stock_to_response(stock, change_map)
+        entry['turnover'] = float(turnover or 0)
+        response.append(entry)
 
     # Fallback: if no turnover data, return highest-priced stocks
     if not response:
-        fallback = db.session.execute(
-            select(Stock).order_by(Stock.price.desc()).limit(limit)
-        ).scalars().all()
-        growth_map = _get_growth_map([s.stock_id for s in fallback])
-        response = [
-            {
-                'stock_id': stock.stock_id,
-                'symbol': stock.symbol,
-                'company': stock.company,
-                'sector': stock.sector,
-                'sub_sector': stock.sub_sector,
-                'country': stock.country,
-                'price': float(stock.price or 0),
-                'quantity': stock.quantity,
-                'last_updated': stock.last_updated.isoformat() if stock.last_updated else None,
-                'turnover': 0.0,
-                'change': float(stock.price or 0) * (growth_map.get(stock.stock_id, 0.0) / 100.0) if growth_map.get(stock.stock_id) else 0.0,
-                'change_pct': growth_map.get(stock.stock_id, 0.0),
-            }
-            for stock in fallback
-        ]
+        fallback_query = select(Stock).order_by(Stock.price.desc()).limit(limit)
+        if asset_classes:
+            fallback_query = fallback_query.where(Stock.asset_class.in_(asset_classes))
+        fallback = db.session.execute(fallback_query).scalars().all()
+        change_map = _get_day_change_map([s.symbol for s in fallback])
+        for stock in fallback:
+            entry = _stock_to_response(stock, change_map)
+            entry['turnover'] = 0.0
+            response.append(entry)
 
     return jsonify(response), 200
 
@@ -363,7 +427,8 @@ def search_stocks_endpoint():
             "min_price": 0,
             "max_price": 100,
             "sector": "" or ["Technology", "Healthcare"],
-            "sub_sector": "" or ["Software", "Biotechnology"]
+            "sub_sector": "" or ["Software", "Biotechnology"],
+            "asset_class": "" or ["equity", "etf", "bond", "reit", "commodity", "crypto"]
         }
     }
     """
@@ -378,14 +443,16 @@ def search_stocks_endpoint():
     max_price = float(filters.get('max_price', 0))
     sector = filters.get('sector', None)
     sub_sector = filters.get('sub_sector', None)
-    
+    asset_class = filters.get('asset_class', None)
+
     results = search_stocks(
         text=text,
         country=country,
         min_price=min_price,
         max_price=max_price,
         sector=sector,
-        sub_sector=sub_sector
+        sub_sector=sub_sector,
+        asset_class=asset_class
     )
     
     return jsonify(_stocks_to_json(results)), 200
@@ -393,96 +460,197 @@ def search_stocks_endpoint():
 @routes_bp.route('/stockbyscore', methods=['GET'])
 def stock_by_score():
     """
-    Return a fixed list of 10 scored stocks (optionally limited via ?limit=10).
-    Uses DB values when present; falls back to placeholders otherwise.
+    Return top-scored stocks ranked by ML prediction score (descending).
+
+    Ranks by the ensemble score by default; `?model=` selects an individual
+    model (e.g. `?model=lgb`). `?asset_class=` (comma-separated) restricts the
+    ranking to one or more asset classes — scores are produced per class, so
+    this ranks within a class. Falls back to a hardcoded list if no scores
+    exist in the DB.
     """
-    score_list = [
-        ("AAPL", "Apple Inc."),
-        ("MSFT", "Microsoft Corporation"),
-        ("GOOGL", "Alphabet Inc."),
-        ("AMZN", "Amazon.com, Inc."),
-        ("META", "Meta Platforms, Inc."),
-        ("NVDA", "NVIDIA Corporation"),
-        ("TSLA", "Tesla, Inc."),
-        ("NFLX", "Netflix, Inc."),
-        ("JPM", "JPMorgan Chase & Co."),
-        ("V", "Visa Inc."),
-    ]
+    try:
+        limit = int(request.args.get("limit", 10))
+    except ValueError:
+        limit = 10
+    limit = max(1, limit)
+
+    requested_model = request.args.get("model")
+    model_name = requested_model or "ensemble"
+    asset_classes = _parse_asset_class_arg()
+
+    def _latest_scores(model_filter):
+        # Latest score per stock, optionally restricted to one model
+        latest_subq = select(
+            Score.stock_id, func.max(Score.score_id).label("max_id")
+        )
+        if model_filter:
+            latest_subq = latest_subq.where(Score.model_name == model_filter)
+        latest_subq = latest_subq.group_by(Score.stock_id).subquery()
+        query = (
+            select(Stock, Score.growth)
+            .join(Score, Stock.stock_id == Score.stock_id)
+            .join(latest_subq, Score.score_id == latest_subq.c.max_id)
+            .order_by(Score.growth.desc())
+            .limit(limit)
+        )
+        if asset_classes:
+            query = query.where(Stock.asset_class.in_(asset_classes))
+        return db.session.execute(query).all()
+
+    scored_stocks = _latest_scores(model_name)
+    if not scored_stocks and not requested_model:
+        # No ensemble rows yet (e.g. scores written before multi-model
+        # support) — fall back to the latest scores from any model.
+        scored_stocks = _latest_scores(None)
+
+    if not scored_stocks:
+        # Fallback when no scores exist yet: popular equities, or the
+        # highest-priced instruments of the requested classes.
+        if asset_classes:
+            fallback_query = (
+                select(Stock)
+                .where(Stock.asset_class.in_(asset_classes))
+                .order_by(Stock.price.desc())
+                .limit(limit)
+            )
+        else:
+            fallback_symbols = ["AAPL", "MSFT", "GOOGL", "AMZN", "META",
+                                "NVDA", "TSLA", "NFLX", "JPM", "V"]
+            fallback_query = select(Stock).where(
+                Stock.symbol.in_(fallback_symbols[:limit])
+            )
+        stocks = db.session.execute(fallback_query).scalars().all()
+        change_map = _get_day_change_map([s.symbol for s in stocks])
+        return jsonify([_stock_to_response(s, change_map) for s in stocks]), 200
+
+    change_map = _get_day_change_map([stock.symbol for stock, _ in scored_stocks])
+
+    response = []
+    for stock, ml_score in scored_stocks:
+        entry = _stock_to_response(stock, change_map)
+        entry['ml_score'] = float(ml_score) if ml_score else 0.0
+        response.append(entry)
+
+    return jsonify(response), 200
+
+
+@routes_bp.route('/recommendations', methods=['GET'])
+def recommended_investments():
+    """
+    Top instruments across all asset classes for a risk profile and time
+    horizon.
+
+    `?risk=` selects the risk tolerance (conservative/balanced/aggressive,
+    default balanced), `?horizon=` the exit timeline (short/medium/long,
+    default medium) and `?limit=` the number of results (default 10). Each
+    (risk, horizon) profile weights the asset classes differently —
+    conservative leans bonds/funds, short horizons lean fast movers — and
+    within a class instruments are ranked by a composite of ML return score,
+    volatility-based risk fit, and horizon fit.
+    """
+    risk = (request.args.get("risk") or "balanced").strip().lower()
+    if risk not in RISK_LEVELS:
+        return jsonify({
+            "error": f"Unknown risk profile '{risk}'",
+            "options": sorted(RISK_LEVELS),
+        }), 400
+
+    horizon = (request.args.get("horizon") or "medium").strip().lower()
+    if horizon not in TIME_HORIZONS:
+        return jsonify({
+            "error": f"Unknown time horizon '{horizon}'",
+            "options": sorted(TIME_HORIZONS),
+        }), 400
 
     try:
         limit = int(request.args.get("limit", 10))
     except ValueError:
         limit = 10
-    limit = max(0, limit)
-    if limit == 0:
-        return jsonify([]), 200
+    limit = max(1, limit)
 
-    selected = score_list[:limit]
-    symbols = [s[0] for s in selected]
-    db_results = db.session.execute(
-        select(Stock).where(Stock.symbol.in_(symbols))
-    ).scalars().all()
-    existing_map = {stock.symbol: stock for stock in db_results}
-    growth_map = _get_growth_map([s.stock_id for s in db_results])
+    results = get_recommendations(risk, horizon, limit)
+    change_map = _get_day_change_map([stock.symbol for stock, _, _ in results])
 
     response = []
-    for symbol, company in selected:
-        stock = existing_map.get(symbol)
-        if stock:
-            change_pct = growth_map.get(stock.stock_id, 0.0)
-            change_abs = float(stock.price or 0) * (change_pct / 100.0) if change_pct else 0.0
-            response.append({
-                'stock_id': stock.stock_id,
-                'symbol': stock.symbol,
-                'company': stock.company,
-                'sector': stock.sector,
-                'sub_sector': stock.sub_sector,
-                'country': stock.country,
-                'price': float(stock.price or 0),
-                'quantity': stock.quantity,
-                'last_updated': stock.last_updated.isoformat() if stock.last_updated else None,
-                'change': change_abs,
-                'change_pct': change_pct,
-            })
-        else:
-            response.append({
-                'stock_id': None,
-                'symbol': symbol,
-                'company': company,
-                'sector': None,
-                'sub_sector': None,
-                'country': None,
-                'price': 0.0,
-                'quantity': 0,
-                'last_updated': None,
-                'change': 0.0,
-                'change_pct': 0.0,
-            })
+    for stock, ml_score, composite in results:
+        entry = _stock_to_response(stock, change_map)
+        entry['composite_score'] = round(composite, 4)
+        if ml_score is not None:
+            entry['ml_score'] = ml_score
+        response.append(entry)
 
     return jsonify(response), 200
 
-def _stocks_to_json(stocks):
-    growth_map = _get_growth_map([s.stock_id for s in stocks])
-    result = []
-    for stock in stocks:
-        change_pct = growth_map.get(stock.stock_id, 0.0)
-        change_abs = float(stock.price or 0) * (change_pct / 100.0) if change_pct else 0.0
-        result.append(
-            {
-                'stock_id': stock.stock_id,
-                'symbol': stock.symbol,
-                'company': stock.company,
-                'sector': stock.sector,
-                'sub_sector': stock.sub_sector,
-                'country': stock.country,
-                'price': float(stock.price),
-                'quantity': stock.quantity,
-                'last_updated': stock.last_updated.isoformat() if stock.last_updated else None,
-                'change': change_abs,
-                'change_pct': change_pct,
-            }
-        )
+
+def _parse_asset_class_arg():
+    """Parse ?asset_class= into a lowercase list (empty list = no filter)."""
+    raw = request.args.get("asset_class", "")
+    return [c.strip().lower() for c in raw.split(",") if c.strip()]
+
+
+def _asset_class_map():
+    """Symbol -> pipeline AssetClass for every instrument in the DB."""
+    rows = db.session.execute(select(Stock.symbol, Stock.asset_class)).all()
+    result = {}
+    for sym, value in rows:
+        try:
+            result[sym] = AssetClass(value or "equity")
+        except ValueError:
+            result[sym] = AssetClass.EQUITY
     return result
+
+
+def _get_day_change_map(symbols):
+    """Day change per symbol from the last two closes in MarketData.
+
+    Returns {symbol: (change_abs, change_pct)}; symbols with fewer than
+    two data points are omitted (callers default to 0).
+    """
+    symbols = [s for s in symbols if s]
+    if not symbols:
+        return {}
+    rows = db.session.execute(
+        select(MarketData.instrument, MarketData.close)
+        .where(MarketData.instrument.in_(symbols))
+        .order_by(MarketData.instrument, MarketData.datetime.desc())
+    ).all()
+    last_closes = {}
+    for instrument, close in rows:
+        closes = last_closes.setdefault(instrument, [])
+        if len(closes) < 2:
+            closes.append(float(close))
+    change_map = {}
+    for symbol, closes in last_closes.items():
+        if len(closes) == 2 and closes[1]:
+            change = closes[0] - closes[1]
+            change_map[symbol] = (change, change / closes[1] * 100.0)
+    return change_map
+
+
+def _stock_to_response(stock, change_map):
+    change_abs, change_pct = change_map.get(stock.symbol, (0.0, 0.0))
+    return {
+        'stock_id': stock.stock_id,
+        'symbol': stock.symbol,
+        'company': stock.company,
+        'sector': stock.sector,
+        'sub_sector': stock.sub_sector,
+        'country': stock.country,
+        'price': float(stock.price or 0),
+        'quantity': stock.quantity,
+        'asset_class': stock.asset_class or 'equity',
+        'expense_ratio': float(stock.expense_ratio) if stock.expense_ratio is not None else None,
+        'yield_pct': float(stock.yield_pct) if stock.yield_pct is not None else None,
+        'duration': float(stock.duration) if stock.duration is not None else None,
+        'category': stock.category,
+        'last_updated': stock.last_updated.isoformat() if stock.last_updated else None,
+        'change': change_abs,
+        'change_pct': change_pct,
+    }
+
+def _stocks_to_json(stocks):
+    change_map = _get_day_change_map([s.symbol for s in stocks])
+    return [_stock_to_response(stock, change_map) for stock in stocks]
 
 @routes_bp.route('/stocks/<symbol>', methods=['GET'])
 def get_stock_by_symbol(symbol):
@@ -510,7 +678,7 @@ def get_stock_by_symbol(symbol):
     
     if not stock:
         return jsonify({'error': f'Stock {symbol.upper()} not found'}), 404
-    
+
     return jsonify({
         'stock_id': stock.stock_id,
         'symbol': stock.symbol,
@@ -520,6 +688,11 @@ def get_stock_by_symbol(symbol):
         'country': stock.country,
         'price': float(stock.price),
         'quantity': stock.quantity,
+        'asset_class': stock.asset_class or 'equity',
+        'expense_ratio': float(stock.expense_ratio) if stock.expense_ratio is not None else None,
+        'yield_pct': float(stock.yield_pct) if stock.yield_pct is not None else None,
+        'duration': float(stock.duration) if stock.duration is not None else None,
+        'category': stock.category,
         'last_updated': stock.last_updated.isoformat() if stock.last_updated else None
     }), 200
 
@@ -640,74 +813,97 @@ def get_market_data(symbol):
         'float_shares': market_data.float_shares
     }), 200
 
+@routes_bp.route('/market-data/<symbol>/history', methods=['GET'])
+def get_market_data_history(symbol):
+    rows = db.session.execute(
+        select(MarketData.datetime, MarketData.close)
+        .where(MarketData.instrument == symbol.upper())
+        .order_by(MarketData.datetime.asc())
+    ).all()
+
+    if not rows:
+        return jsonify({'error': f'No market data found for {symbol.upper()}'}), 404
+
+    return jsonify([
+        {'date': dt.isoformat(), 'close': float(close)}
+        for dt, close in rows
+    ]), 200
+
+
 @routes_bp.route('/market-data/<symbol>/populate', methods=['POST'])
 def populate_market_data(symbol):
     """
-    Fetch today's market data from Yahoo Finance and store it in the database.
-    
+    Fetch market data for one symbol through the ingestion pipeline
+    (provider failover + QC + SQLite/Qlib writes + stock price refresh).
+
     POST /market-data/AAPL/populate
-    
-    Creates a new market_data record with today's OHLCV data plus calculated metrics.
-    Factor is calculated as the cumulative split adjustment multiplier.
+
+    Fetches new bars since the symbol's last ingested date (or a 1-year
+    backfill if the symbol has no history yet).
     """
     try:
-        market_data = create_market_data_from_yahoo(symbol)
-        
-        db.session.add(market_data)
-        db.session.commit()
-        
+        report = run_update(
+            [symbol.upper()],
+            db_path=app_db_path(current_app.config['SQLALCHEMY_DATABASE_URI']),
+            refresh_prices=True,
+            asset_class_map=_asset_class_map(),
+        )
+        result = report.to_dict()
+
+        if report.failed:
+            return jsonify({
+                'error': f'Failed to populate market data for {symbol.upper()}',
+                'report': result,
+            }), 502
+
         return jsonify({
-            'message': f'Market data for {symbol.upper()} created successfully',
-            'data': {
-                'id': market_data.id,
-                'datetime': market_data.datetime.isoformat(),
-                'instrument': market_data.instrument,
-                'open': float(market_data.open),
-                'high': float(market_data.high),
-                'low': float(market_data.low),
-                'close': float(market_data.close),
-                'volume': market_data.volume,
-                'vwap': float(market_data.vwap) if market_data.vwap else None,
-                'amount': float(market_data.amount) if market_data.amount else None,
-                'factor': float(market_data.factor) if market_data.factor else None,
-                'turnover': float(market_data.turnover) if market_data.turnover else None,
-                'float_shares': market_data.float_shares
-            }
-        }), 201
-        
-    except ValueError as e:
-        return jsonify({
-            'error': f'Failed to populate market data for {symbol}',
-            'details': str(e)
-        }), 400
-        
+            'message': f'Market data for {symbol.upper()} updated',
+            'report': result,
+        }), 200
+
     except Exception as e:
-        db.session.rollback()
         return jsonify({
             'error': f'Failed to populate market data for {symbol}',
             'details': str(e)
         }), 500
 
 
+@routes_bp.route('/market-data/update', methods=['POST'])
+def update_all_market_data():
+    """
+    Incrementally refresh market data for every instrument in the DB and
+    update Stock.price from the latest close. Intended for a daily
+    after-close cron; also reachable via POST /cron/daily.
+    """
+    try:
+        symbols = db.session.execute(select(Stock.symbol)).scalars().all()
+        if not symbols:
+            return jsonify({'error': 'No instruments in the database'}), 404
 
-# =========================
-#  ACCOUNT ROUTES
-# =========================
+        report = run_update(
+            sorted(symbols),
+            db_path=app_db_path(current_app.config['SQLALCHEMY_DATABASE_URI']),
+            refresh_prices=True,
+            asset_class_map=_asset_class_map(),
+        )
+        # Prices changed under SQLAlchemy's feet via the pipeline's own
+        # connection — drop any cached Stock rows in this session.
+        db.session.expire_all()
 
-def _get_growth_map(stock_ids):
-    if not stock_ids:
-        return {}
-    latest_score_subq = (
-        select(Score.stock_id, func.max(Score.score_id).label("max_id"))
-        .where(Score.stock_id.in_(stock_ids))
-        .group_by(Score.stock_id)
-        .subquery()
-    )
-    scores = db.session.execute(
-        select(Score.stock_id, Score.growth)
-        .join(latest_score_subq, Score.score_id == latest_score_subq.c.max_id)
-    ).all()
-    return {stock_id: float(growth or 0) for stock_id, growth in scores}
+        result = report.to_dict()
+        status_code = 200 if not report.failed else 207
+        return jsonify({
+            'message': (
+                f"Updated {len(report.fetched)} symbols, "
+                f"{len(report.up_to_date)} already current, "
+                f"{len(report.failed)} failed"
+            ),
+            'report': result,
+        }), status_code
+
+    except Exception as e:
+        return jsonify({'error': 'Market data update failed', 'details': str(e)}), 500
+
 
 
 # =========================
@@ -724,23 +920,21 @@ def get_user_account():
     if not account:
         return jsonify({'error': 'Account not found'}), 404
     
-    # Calculate total holdings value from MongoDB stock prices
     holdings = Holding.query.filter(Holding.user_id == user_id).all()
     total_holdings_value = 0.0
-    
+
     for holding in holdings:
-        stock = MongoStock.objects(stock_id=holding.stock_id).first()
+        stock = db.session.get(Stock, holding.stock_id)
         if stock and stock.price:
             total_holdings_value += float(stock.price) * holding.quantity
-    
+
     response = jsonify({
         'user_id': account.user_id,
-        'balance': total_holdings_value,  # Total value of holdings
-        'account_balance': float(account.balance),  # Account balance (cash)
+        'cash_balance': float(account.balance),
+        'holdings_value': total_holdings_value,
         'created_at': account.created_at.isoformat() if account.created_at else None,
         'updated_at': account.updated_at.isoformat() if account.updated_at else None
     })
-    # Prevent caching to ensure fresh data after transactions
     response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
     response.headers['Pragma'] = 'no-cache'
     response.headers['Expires'] = '0'
@@ -752,33 +946,30 @@ def get_user_account():
 def get_account_by_user_id(user_id):
     """Get account by user_id (with authorization check)"""
     requesting_user_id = int(get_jwt_identity())
-    
-    # Authorization: user can only access their own account
+
     if requesting_user_id != user_id:
         return jsonify({'error': 'Unauthorized'}), 403
-    
+
     account = Account.query.filter_by(user_id=user_id).first()
-    
+
     if not account:
         return jsonify({'error': 'Account not found'}), 404
-    
-    # Calculate total holdings value from MongoDB stock prices
+
     holdings = Holding.query.filter(Holding.user_id == user_id).all()
     total_holdings_value = 0.0
-    
+
     for holding in holdings:
-        stock = MongoStock.objects(stock_id=holding.stock_id).first()
+        stock = db.session.get(Stock, holding.stock_id)
         if stock and stock.price:
             total_holdings_value += float(stock.price) * holding.quantity
-    
+
     response = jsonify({
         'user_id': account.user_id,
-        'balance': total_holdings_value,  # Total value of holdings
-        'account_balance': float(account.balance),  # Account balance (cash)
+        'cash_balance': float(account.balance),
+        'holdings_value': total_holdings_value,
         'created_at': account.created_at.isoformat() if account.created_at else None,
         'updated_at': account.updated_at.isoformat() if account.updated_at else None
     })
-    # Prevent caching to ensure fresh data after transactions
     response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
     response.headers['Pragma'] = 'no-cache'
     response.headers['Expires'] = '0'
@@ -872,8 +1063,7 @@ def get_user_holdings():
     
     holdings_data = []
     for holding in holdings:
-        # Fetch stock data from MongoDB
-        stock = MongoStock.objects(stock_id=holding.stock_id).first()
+        stock = db.session.get(Stock, holding.stock_id)
         
         # Calculate average purchase price from transactions
         transactions = Transaction.query.filter(
@@ -897,6 +1087,7 @@ def get_user_holdings():
             'stock_symbol': stock.symbol if stock else None,
             'stock_company': stock.company if stock else None,
             'stock_price': current_price,
+            'asset_class': (stock.asset_class or 'equity') if stock else None,
             'quantity': holding.quantity,
             'purchase_price': round(avg_purchase_price, 2),
             'growth_percent': round(growth_percent, 2),
@@ -929,8 +1120,7 @@ def get_holdings_by_user_id(user_id):
     
     holdings_data = []
     for holding in holdings:
-        # Fetch stock data from MongoDB
-        stock = MongoStock.objects(stock_id=holding.stock_id).first()
+        stock = db.session.get(Stock, holding.stock_id)
         
         # Calculate average purchase price from transactions
         transactions = Transaction.query.filter(
@@ -954,6 +1144,7 @@ def get_holdings_by_user_id(user_id):
             'stock_symbol': stock.symbol if stock else None,
             'stock_company': stock.company if stock else None,
             'stock_price': current_price,
+            'asset_class': (stock.asset_class or 'equity') if stock else None,
             'quantity': holding.quantity,
             'purchase_price': round(avg_purchase_price, 2),
             'growth_percent': round(growth_percent, 2),
@@ -984,8 +1175,7 @@ def create_or_update_holding():
     if not stock_id:
         return jsonify({'error': 'stock_id is required'}), 400
     
-    # Check if stock exists in MongoDB
-    stock = MongoStock.objects(stock_id=stock_id).first()
+    stock = db.session.get(Stock, stock_id)
     if not stock:
         return jsonify({'error': 'Stock not found'}), 404
     
@@ -1031,6 +1221,72 @@ def delete_holding(holding_id):
     db.session.commit()
     
     return jsonify({'message': 'Holding deleted successfully'}), 200
+
+
+# =========================
+#  WATCHLIST ROUTES
+# =========================
+
+@routes_bp.route('/watchlist', methods=['GET'])
+@jwt_required()
+def get_watchlist():
+    """Get all watched stocks for the authenticated user, with day change."""
+    user_id = int(get_jwt_identity())
+
+    stocks = db.session.execute(
+        select(Stock)
+        .join(Watchlist, Stock.stock_id == Watchlist.stock_id)
+        .where(Watchlist.user_id == user_id)
+        .order_by(Stock.symbol)
+    ).scalars().all()
+
+    response = jsonify(_stocks_to_json(stocks))
+    response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    return response, 200
+
+
+@routes_bp.route('/watchlist', methods=['POST'])
+@jwt_required()
+def add_to_watchlist():
+    """Add a stock to the authenticated user's watchlist. Body: {"stock_id": 1} or {"symbol": "AAPL"}."""
+    user_id = int(get_jwt_identity())
+    data = request.get_json() or {}
+
+    stock = None
+    if data.get('stock_id'):
+        stock = db.session.get(Stock, data['stock_id'])
+    elif data.get('symbol'):
+        stock = db.session.execute(
+            select(Stock).where(Stock.symbol == str(data['symbol']).upper())
+        ).scalar_one_or_none()
+
+    if not stock:
+        return jsonify({'error': 'Stock not found'}), 404
+
+    existing = Watchlist.query.filter_by(user_id=user_id, stock_id=stock.stock_id).first()
+    if existing:
+        return jsonify({'message': 'Already in watchlist', 'stock_id': stock.stock_id}), 200
+
+    db.session.add(Watchlist(user_id=user_id, stock_id=stock.stock_id))
+    db.session.commit()
+
+    return jsonify({'message': 'Added to watchlist', 'stock_id': stock.stock_id}), 201
+
+
+@routes_bp.route('/watchlist/<int:stock_id>', methods=['DELETE'])
+@jwt_required()
+def remove_from_watchlist(stock_id):
+    """Remove a stock from the authenticated user's watchlist."""
+    user_id = int(get_jwt_identity())
+
+    entry = Watchlist.query.filter_by(user_id=user_id, stock_id=stock_id).first()
+    if not entry:
+        return jsonify({'error': 'Stock not in watchlist'}), 404
+
+    db.session.delete(entry)
+    db.session.commit()
+
+    return jsonify({'message': 'Removed from watchlist', 'stock_id': stock_id}), 200
 
 
 @cron_bp.route("/cron/daily", methods=["POST"])

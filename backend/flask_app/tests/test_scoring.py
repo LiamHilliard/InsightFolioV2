@@ -31,17 +31,27 @@ def test_load_config_from_env(monkeypatch):
     assert cfg.region == "US"
 
 
+@patch("flask_app.app.scoring._validation_labels")
 @patch("flask_app.app.scoring.train_model")
 @patch("flask_app.app.scoring.build_dataset")
+@patch("flask_app.app.scoring.compute_segments")
 @patch("flask_app.app.scoring.ensure_qlib_initialized")
-def test_run_scoring_workflow(mock_init, mock_build_dataset, mock_train_model):
-    dataset = MagicMock()
-    mock_build_dataset.return_value = dataset
-    model = MagicMock()
-    mock_train_model.return_value = model
-    model.predict.return_value = pd.Series(
-        [0.1, 0.2], index=[("AAPL", datetime(2024, 1, 1)), ("MSFT", datetime(2024, 1, 1))]
+def test_run_scoring_workflow(
+    mock_init, mock_segments, mock_build_dataset, mock_train_model, mock_valid_labels
+):
+    index = pd.MultiIndex.from_tuples(
+        [(datetime(2024, 1, 1), "AAPL"), (datetime(2024, 1, 1), "MSFT")]
     )
+    mock_segments.return_value = {
+        "train": ("2020-01-01", "2020-06-30"),
+        "valid": ("2020-07-01", "2020-09-30"),
+        "test": ("2020-10-01", "2020-12-31"),
+    }
+    mock_build_dataset.return_value = MagicMock()
+    mock_valid_labels.return_value = pd.Series([0.01, 0.02], index=index)
+    model = MagicMock()
+    model.predict.return_value = pd.Series([0.1, 0.2], index=index)
+    mock_train_model.return_value = model
 
     config = QlibConfig(
         provider_uri="/tmp/qlib_data",
@@ -50,20 +60,22 @@ def test_run_scoring_workflow(mock_init, mock_build_dataset, mock_train_model):
         start_date="2020-01-01",
         end_date="2020-12-31",
         train_end_date="2020-06-30",
-        cache_dir="/tmp/qlib_cache",
     )
 
-    response = run_scoring_workflow(config)
+    response = run_scoring_workflow(config, models=["lgb"])
     assert mock_init.called
     assert mock_build_dataset.called
     assert mock_train_model.called
+    assert response["models"]["lgb"]["status"] == "ok"
+    assert response["segments"]["train"] == ["2020-01-01", "2020-06-30"]
+    assert len(response["ensemble"]["results"]) == 2
     assert len(response["results"]) == 2
 
 
 @patch("flask_app.app.scoring._serialize_timestamp", lambda value: "2024-01-01")
 def test_format_scores_handles_series_and_dataframe():
-    series = pd.Series([0.5], index=[("AAPL", datetime(2024, 1, 1))])
-    df = pd.DataFrame({"score": [0.7]}, index=[("MSFT", datetime(2024, 1, 1))])
+    series = pd.Series([0.5], index=[(datetime(2024, 1, 1), "AAPL")])
+    df = pd.DataFrame({"score": [0.7]}, index=[(datetime(2024, 1, 1), "MSFT")])
 
     series_scores = format_scores(series)
     df_scores = format_scores(df)
@@ -75,7 +87,7 @@ def test_format_scores_handles_series_and_dataframe():
 
 
 @patch("flask_app.app.scoring.qlib.init")
-def test_ensure_qlib_initialized_runs_once(mock_init, tmp_path):
+def test_ensure_qlib_initialized_runs_once(mock_init):
     config = QlibConfig(
         provider_uri="/tmp/qlib_data",
         region="CN",
@@ -83,7 +95,6 @@ def test_ensure_qlib_initialized_runs_once(mock_init, tmp_path):
         start_date="2020-01-01",
         end_date="2020-12-31",
         train_end_date="2020-06-30",
-        cache_dir=str(tmp_path / "cache"),
     )
 
     try:
@@ -93,8 +104,6 @@ def test_ensure_qlib_initialized_runs_once(mock_init, tmp_path):
         _QLIB_STATE.initialized = False
 
     assert mock_init.call_count == 1
-    assert (tmp_path / "cache" / "expression").exists()
-    assert (tmp_path / "cache" / "dataset").exists()
 
 
 @patch("flask_app.app.scoring.D.list_instruments", create=True)
@@ -106,15 +115,15 @@ def test_resolve_symbols_prefers_config(mock_list):
         start_date="2020-01-01",
         end_date="2020-12-31",
         train_end_date="2020-06-30",
-        cache_dir="/tmp/cache",
     )
     symbols = _resolve_symbols(config)
     mock_list.assert_not_called()
     assert symbols == ["AAA", "BBB"]
 
 
+@patch("flask_app.app.scoring.D.instruments", create=True)
 @patch("flask_app.app.scoring.D.list_instruments", create=True)
-def test_resolve_symbols_fetches_from_provider(mock_list):
+def test_resolve_symbols_fetches_from_provider(mock_list, mock_instruments):
     mock_list.return_value = ["CCC", "DDD"]
     config = QlibConfig(
         provider_uri="/tmp/qlib_data",
@@ -123,15 +132,15 @@ def test_resolve_symbols_fetches_from_provider(mock_list):
         start_date="2020-01-01",
         end_date="2020-12-31",
         train_end_date="2020-06-30",
-        cache_dir="/tmp/cache",
     )
     symbols = _resolve_symbols(config)
     mock_list.assert_called_once()
     assert symbols == ["CCC", "DDD"]
 
 
+@patch("flask_app.app.scoring.D.instruments", create=True)
 @patch("flask_app.app.scoring.D.list_instruments", return_value=[], create=True)
-def test_resolve_symbols_raises_when_provider_empty(mock_list):
+def test_resolve_symbols_raises_when_provider_empty(mock_list, mock_instruments):
     config = QlibConfig(
         provider_uri="/tmp/qlib_data",
         region="US",
@@ -139,7 +148,6 @@ def test_resolve_symbols_raises_when_provider_empty(mock_list):
         start_date="2020-01-01",
         end_date="2020-12-31",
         train_end_date="2020-06-30",
-        cache_dir="/tmp/cache",
     )
     with pytest.raises(ValueError):
         _resolve_symbols(config)
@@ -160,4 +168,4 @@ def test_train_model_wraps_missing_lightgbm(monkeypatch):
     with pytest.raises(RuntimeError) as excinfo:
         train_model(MagicMock())
 
-    assert "LightGBM is not available" in str(excinfo.value)
+    assert "Model backend for 'lgb' is not available" in str(excinfo.value)

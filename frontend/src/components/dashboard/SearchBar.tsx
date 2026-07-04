@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { Search, ChevronLeft, ChevronRight } from 'lucide-react';
 import Fuse from 'fuse.js';
-import axios from 'axios';
+import apiClient from '../../services/apiClient';
 import FilterButton, { FilterValues } from '../form/FilterButton';
 import './SearchBar.css';
 
@@ -13,8 +13,6 @@ type StockBasic = {
 type SearchBarProps = {
   onSubmit?: (searchText: string, filters: FilterValues) => void;
 };
-
-const API_BASE = process.env.REACT_APP_API_BASE || 'http://127.0.0.1:5001';
 
 const SearchBar: React.FC<SearchBarProps> = ({ onSubmit }) => {
   const [searchText, setSearchText] = useState('');
@@ -53,7 +51,7 @@ const SearchBar: React.FC<SearchBarProps> = ({ onSubmit }) => {
     hasFetchedRef.current = true;
     
     try {
-      const response = await axios.get(`${API_BASE}/stocks/all/symbols`);
+      const response = await apiClient.get('/stocks/all/symbols');
       const stocks: StockBasic[] = response.data.map((stock: any) => ({
         symbol: stock.symbol,
         company: stock.company
@@ -172,7 +170,7 @@ const SearchBar: React.FC<SearchBarProps> = ({ onSubmit }) => {
           className="dashboard__search-input"
           type="search"
           placeholder="Search by symbol or company name..."
-          aria-label="Search stocks"
+          aria-label="Search the market"
           value={searchText}
           onChange={handleInputChange}
           onKeyDown={handleKeyDown}
@@ -183,7 +181,7 @@ const SearchBar: React.FC<SearchBarProps> = ({ onSubmit }) => {
         {showSuggestions && (
           <div className="search-suggestions">
             {isLoadingStocks ? (
-              <div className="search-suggestions__loading">Loading stocks...</div>
+              <div className="search-suggestions__loading">Loading symbols...</div>
             ) : searchResults.length === 0 ? (
               <div className="search-suggestions__empty">No matches found</div>
             ) : (

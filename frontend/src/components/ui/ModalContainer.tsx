@@ -11,6 +11,8 @@ type ModalContainerProps = {
   onClose?: () => void;
   stocks?: StockCardProps[];
   onSelectStock?: (stock: StockCardProps) => void;
+  isLoading?: boolean;
+  error?: string | null;
 };
 
 const RESULTS_PER_PAGE = 10;
@@ -21,7 +23,9 @@ const ModalContainer: React.FC<ModalContainerProps> = ({
   children,
   onClose,
   stocks = [],
-  onSelectStock
+  onSelectStock,
+  isLoading = false,
+  error = null
 }) => {
   const [currentPage, setCurrentPage] = useState(0);
 
@@ -57,7 +61,15 @@ const ModalContainer: React.FC<ModalContainerProps> = ({
         </button>
         <h2 className="modal__title">{title}</h2>
         {children}
-        {stocks.length > 0 ? (
+        {isLoading ? (
+          <p style={{ textAlign: 'center', padding: '2rem', color: '#6b7280' }}>
+            Searching...
+          </p>
+        ) : error ? (
+          <p style={{ textAlign: 'center', padding: '2rem', color: '#d64545' }}>
+            {error}
+          </p>
+        ) : stocks.length > 0 ? (
           <>
             <StockListView stocks={paginatedStocks} onSelectStock={onSelectStock} />
             

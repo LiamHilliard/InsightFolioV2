@@ -3,7 +3,7 @@ import TextField from '../../components/form/TextField';
 import PrimaryButton from '../../components/form/PrimaryButton';
 import styles from './SignUpForm.module.css';
 import { Link, useNavigate } from 'react-router-dom';
-import axios from 'axios';
+import apiClient from '../../services/apiClient';
 
 type SignUpValues = {
   username: string;
@@ -25,7 +25,7 @@ const SignUpForm = () => {
   const onSubmit = async (values: SignUpValues) => {
     try {
       
-      const response = await axios.post('http://127.0.0.1:5001/signup', {
+      const response = await apiClient.post('/signup', {
         username: values.username || '',
         email: values.email,
         password: values.password

@@ -34,11 +34,11 @@ class User(db.Model):
 
 
 # =========================
-#  MODEL: STOCKS
+#  MODEL: STOCKS (instruments — equities, ETFs, bond ETFs, REITs, commodities, crypto)
 # =========================
 class Stock(db.Model):
     __tablename__ = 'stocks'
-    
+
     stock_id = db.Column('StockID', db.Integer, primary_key=True, autoincrement=True)
     symbol = db.Column('Symbol', db.String(10), unique=True, nullable=False)
     company = db.Column('Company', db.String(100), nullable=False)
@@ -47,6 +47,12 @@ class Stock(db.Model):
     country = db.Column('Country', db.String(100))
     price = db.Column('Price', db.Numeric(15, 2), nullable=False)
     quantity = db.Column('Quantity', db.BigInteger, default=0)
+    # Values match data_pipeline.providers.base.AssetClass
+    asset_class = db.Column('AssetClass', db.String(20), nullable=False, default='equity')
+    expense_ratio = db.Column('ExpenseRatio', db.Numeric(6, 4))  # funds, % per year
+    yield_pct = db.Column('YieldPct', db.Numeric(6, 3))          # bond funds, SEC yield %
+    duration = db.Column('Duration', db.Numeric(6, 2))           # bond funds, years
+    category = db.Column('Category', db.String(50))              # e.g. "REIT", "Gold", "Treasury Long"
     last_updated = db.Column('LastUpdated', db.DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
     
     # Relationships
@@ -70,6 +76,10 @@ class Score(db.Model):
     quantity = db.Column('Quantity', db.BigInteger)
     volatility = db.Column('Volatility', db.Numeric(10, 4))
     growth = db.Column('Growth', db.Numeric(10, 4))
+    model_name = db.Column('ModelName', db.String(50))
+    train_start = db.Column('TrainStart', db.Date)
+    train_end = db.Column('TrainEnd', db.Date)
+    created_at = db.Column('CreatedAt', db.DateTime, default=lambda: datetime.now(timezone.utc))
 
     def __repr__(self):
         return f'<Score {self.score_id} for Stock {self.stock_id}>'
@@ -164,8 +174,28 @@ class Holding(db.Model):
     holding_id = db.Column('HoldingID', db.Integer, primary_key=True, autoincrement=True)
     user_id = db.Column('UserID', db.Integer, db.ForeignKey('users.UserID', ondelete='CASCADE', onupdate='CASCADE'), nullable=False)
     stock_id = db.Column('StockID', db.Integer, db.ForeignKey('stocks.StockID', ondelete='CASCADE', onupdate='CASCADE'), nullable=False)
+    # Whole units only (v1): crypto trades in whole coins, no fractional shares
     quantity = db.Column('Quantity', db.BigInteger, default=0, nullable=False)
     updated_at = db.Column('UpdatedAt', db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     def __repr__(self):
         return f'<Holding {self.holding_id} - User {self.user_id} Stock {self.stock_id}>'
+
+
+# =========================
+#  MODEL: WATCHLIST
+# =========================
+class Watchlist(db.Model):
+    __tablename__ = 'watchlist'
+
+    watchlist_id = db.Column('WatchlistID', db.Integer, primary_key=True, autoincrement=True)
+    user_id = db.Column('UserID', db.Integer, db.ForeignKey('users.UserID', ondelete='CASCADE', onupdate='CASCADE'), nullable=False)
+    stock_id = db.Column('StockID', db.Integer, db.ForeignKey('stocks.StockID', ondelete='CASCADE', onupdate='CASCADE'), nullable=False)
+    created_at = db.Column('CreatedAt', db.DateTime, default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        db.UniqueConstraint('UserID', 'StockID', name='uq_user_stock_watchlist'),
+    )
+
+    def __repr__(self):
+        return f'<Watchlist {self.watchlist_id} - User {self.user_id} Stock {self.stock_id}>'

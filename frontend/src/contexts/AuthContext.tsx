@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import React, { createContext, useContext, useState, ReactNode } from 'react';
+import apiClient from '../services/apiClient';
 
 type User = {
   id: number;
@@ -8,39 +9,44 @@ type User = {
 
 type AuthContextType = {
   user: User | null;
-  login: (email: string, password: string) => Promise<void>;
-  setUserData: (user: User) => void;
+  login: (usernameOrEmail: string, password: string) => Promise<void>;
   logout: () => void;
   isAuthenticated: boolean;
 };
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+function getStoredUser(): User | null {
+  try {
+    const stored = localStorage.getItem('user');
+    return stored ? JSON.parse(stored) : null;
+  } catch {
+    return null;
+  }
+}
+
 export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<User | null>(getStoredUser);
 
-  useEffect(() => {
-    // Check for stored user on mount
-    const storedUser = localStorage.getItem('user');
-    if (storedUser) {
-      setUser(JSON.parse(storedUser));
+  const login = async (usernameOrEmail: string, password: string) => {
+    const response = await apiClient.post('/login', {
+      username: usernameOrEmail,
+      password,
+    });
+
+    const token = response.data.token || response.data.access_token;
+    if (token) {
+      localStorage.setItem('token', token);
     }
-  }, []);
+    if (response.data.refresh_token) {
+      localStorage.setItem('refresh_token', response.data.refresh_token);
+    }
 
-  const login = async (email: string, password: string) => {
-    // This should be replaced with actual API call
-    // For now, mock the user data
-    const mockUser: User = {
-      id: 1,
-      email: email,
-      username: email.split('@')[0]
+    const userData: User = {
+      id: response.data.user.user_id,
+      email: response.data.user.email,
+      username: response.data.user.username,
     };
-    
-    setUser(mockUser);
-    localStorage.setItem('user', JSON.stringify(mockUser));
-  };
-
-  const setUserData = (userData: User) => {
     setUser(userData);
     localStorage.setItem('user', JSON.stringify(userData));
   };
@@ -49,10 +55,11 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setUser(null);
     localStorage.removeItem('user');
     localStorage.removeItem('token');
+    localStorage.removeItem('refresh_token');
   };
 
   return (
-    <AuthContext.Provider value={{ user, login, setUserData, logout, isAuthenticated: !!user }}>
+    <AuthContext.Provider value={{ user, login, logout, isAuthenticated: !!user }}>
       {children}
     </AuthContext.Provider>
   );

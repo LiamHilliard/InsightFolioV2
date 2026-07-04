@@ -1,7 +1,5 @@
 import apiClient from './apiClient';
 
-const API_BASE = process.env.REACT_APP_API_URL || 'http://127.0.0.1:5001';
-
 export interface TransactionRequest {
   email: string;
   symbol: string;
@@ -35,6 +33,8 @@ export interface Holding {
   symbol?: string;
   company?: string;
   price?: number;
+  /** Matches the backend pipeline enum: equity, etf, bond, reit, commodity, crypto */
+  asset_class?: string;
 }
 
 /**
@@ -106,19 +106,27 @@ export const getUserHoldings = async (userId: number): Promise<Holding[]> => {
   }
 };
 
+export interface UserAccount {
+  cashBalance: number;
+  holdingsValue: number;
+}
+
 /**
- * Get user's account balance
+ * Get user's account: cash balance and total value of held stocks
  */
-export const getUserAccount = async (userId: number): Promise<{ balance: number; account_balance: number }> => {
+export const getUserAccount = async (userId: number): Promise<UserAccount> => {
   try {
     const response = await apiClient.get(`/account/${userId}`);
-    return response.data;
+    return {
+      cashBalance: response.data.cash_balance ?? 0,
+      holdingsValue: response.data.holdings_value ?? 0,
+    };
   } catch (error: any) {
     console.error('Failed to fetch account:', error);
     // If account doesn't exist (404), return default balances
     if (error.response?.status === 404) {
       console.warn(`Account not found for user ${userId}, returning default balances`);
-      return { balance: 0, account_balance: 0 };
+      return { cashBalance: 0, holdingsValue: 0 };
     }
     throw error;
   }
@@ -137,9 +145,36 @@ export const getStockBySymbol = async (symbol: string): Promise<any> => {
   }
 };
 
-/**
- * Get portfolio historical performance data based on actual holdings and stock prices
- */
+export interface TransactionHistoryItem {
+  transaction_id: number;
+  stock_symbol: string;
+  stock_company: string;
+  transaction_type: string;
+  quantity: number;
+  price: number;
+  date: string;
+}
+
+export const getTransactionHistory = async (): Promise<TransactionHistoryItem[]> => {
+  try {
+    const response = await apiClient.get('/transactions');
+    return response.data;
+  } catch (error) {
+    console.error('Failed to fetch transaction history:', error);
+    return [];
+  }
+};
+
+export const getStockPriceHistory = async (symbol: string): Promise<{ date: string; close: number }[]> => {
+  try {
+    const response = await apiClient.get(`/market-data/${symbol}/history`);
+    return response.data;
+  } catch (error) {
+    console.error('Failed to fetch stock price history:', error);
+    return [];
+  }
+};
+
 export const getPortfolioHistory = async (userId: number): Promise<{ date: string; value: number }[]> => {
   try {
     const response = await apiClient.get(`/portfolio/history/${userId}`);

@@ -92,6 +92,43 @@
   outline: none;
 }
 
+.dashboard__asset-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dashboard__asset-tab {
+  border: 2px solid rgba(33, 34, 39, 0.12);
+  background-color: #ffffff;
+  border-radius: 999px;
+  padding: 8px 18px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: rgba(33, 34, 39, 0.75);
+  cursor: pointer;
+  transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+}
+
+.dashboard__asset-tab:hover,
+.dashboard__asset-tab:focus-visible {
+  border-color: rgba(32, 111, 39, 0.5);
+  color: #206f27;
+  outline: none;
+}
+
+.dashboard__asset-tab--active {
+  background-color: #206f27;
+  border-color: #206f27;
+  color: #ffffff;
+}
+
+.dashboard__asset-tab--active:hover,
+.dashboard__asset-tab--active:focus-visible {
+  color: #ffffff;
+}
+
 .dashboard__section {
   display: flex;
   flex-direction: column;
@@ -203,6 +240,70 @@
   justify-self: start;
 }
 
+.dashboard__picker-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 40px;
+  align-items: flex-start;
+}
+
+.dashboard__risk-picker {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+
+.dashboard__risk-label {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: rgba(33, 34, 39, 0.8);
+}
+
+.dashboard__risk-options {
+  display: inline-flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dashboard__risk-option {
+  border: 2px solid rgba(33, 34, 39, 0.12);
+  background-color: #ffffff;
+  border-radius: 999px;
+  padding: 6px 16px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: rgba(33, 34, 39, 0.75);
+  cursor: pointer;
+  transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+}
+
+.dashboard__risk-option:hover,
+.dashboard__risk-option:focus-visible {
+  border-color: rgba(32, 111, 39, 0.5);
+  color: #206f27;
+  outline: none;
+}
+
+.dashboard__risk-option--active {
+  background-color: #206f27;
+  border-color: #206f27;
+  color: #ffffff;
+}
+
+.dashboard__risk-option--active:hover,
+.dashboard__risk-option--active:focus-visible {
+  color: #ffffff;
+}
+
+.dashboard__risk-description {
+  margin: 0;
+  flex-basis: 100%;
+  font-size: 0.9rem;
+  color: rgba(33, 34, 39, 0.65);
+}
+
 .dashboard__section--with-meta .dashboard__meta {
   margin-top: 8px;
   color: rgba(33, 34, 39, 0.7);
@@ -233,4 +334,19 @@
   .dashboard__grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+.dashboard__retry {
+  background: none;
+  border: 1px solid #206f27;
+  color: #206f27;
+  border-radius: 8px;
+  padding: 2px 12px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-left: 8px;
+}
+
+.dashboard__retry:hover {
+  background-color: rgba(32, 111, 39, 0.08);
 }

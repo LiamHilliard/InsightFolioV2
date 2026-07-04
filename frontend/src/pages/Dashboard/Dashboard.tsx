@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import TopNav from '../../components/layout/TopNav';
 import StockSection from '../../components/layout/StockSection';
 import type { StockCardProps } from '../../components/layout/StockCard';
@@ -8,158 +8,162 @@ import type { FilterValues } from '../../components/form/FilterButton';
 import HoldingDetailModal from '../../components/portfolio/HoldingDetailModal';
 import type { Holding } from '../../components/portfolio/HoldingsSection';
 import type { PerformancePoint } from '../../components/portfolio/BalanceSection';
-import axios from 'axios';
-import { processTransaction, getStockBySymbol } from '../../services/transactionService';
+import apiClient from '../../services/apiClient';
+import { processTransaction, getStockBySymbol, getStockPriceHistory } from '../../services/transactionService';
+import { getWatchlist, addToWatchlist, removeFromWatchlist } from '../../services/watchlistService';
 import { useAuth } from '../../contexts/AuthContext';
+import { useToast } from '../../contexts/ToastContext';
+import { ASSET_CLASS_TABS, AssetClassTabId } from '../../utils/assetClasses';
 import './Dashboard.css';
 
 type Stock = StockCardProps;
 
-const topScoreStocks: Stock[] = [
-  { symbol: 'NVDA', company: 'NVIDIA Corp.', price: 842.22, sector: 'Technology', sub_sector: 'Semiconductors', change: 6.42, changePercent: 0.77 },
-  { symbol: 'AMD', company: 'Advanced Micro Devices, Inc. CDR', price: 203.78, sector: 'Technology', sub_sector: 'Semiconductors', change: -2.24, changePercent: -1.09 },
-  { symbol: 'NFLX', company: 'Netflix Inc.', price: 612.45, sector: 'Communication Services', sub_sector: 'Entertainment', change: 5.31, changePercent: 0.87 },
-  { symbol: 'PYPL', company: 'PayPal Holdings', price: 72.58, sector: 'Financial Services', sub_sector: 'Credit Services', change: -0.65, changePercent: -0.89 },
-  { symbol: 'ADBE', company: 'Adobe Inc.', price: 528.44, sector: 'Technology', sub_sector: 'Software - Application', change: 3.24, changePercent: 0.62 },
-  { symbol: 'CRM', company: 'Salesforce Inc.', price: 221.11, sector: 'Technology', sub_sector: 'Software - Application', change: 1.74, changePercent: 0.77 },
-  { symbol: 'AVGO', company: 'Broadcom Inc.', price: 1362.32, sector: 'Technology', sub_sector: 'Semiconductors', change: 12.45, changePercent: 0.92 },
-  { symbol: 'COST', company: 'Costco Wholesale', price: 899.01, sector: 'Consumer Defensive', sub_sector: 'Discount Stores', change: 5.72, changePercent: 0.64 },
-  { symbol: 'MA', company: 'Mastercard Inc.', price: 485.2, sector: 'Financial Services', sub_sector: 'Credit Services', change: -2.34, changePercent: -0.48 },
-  { symbol: 'UNH', company: 'UnitedHealth Group', price: 533.17, sector: 'Healthcare', sub_sector: 'Healthcare Plans', change: 3.76, changePercent: 0.71 }
+type RiskProfileId = 'conservative' | 'balanced' | 'aggressive';
+
+const RISK_OPTIONS: Array<{ id: RiskProfileId; label: string; description: string }> = [
+  {
+    id: 'conservative',
+    label: 'Conservative',
+    description: 'Mostly bonds and funds — steadier value, lower growth.',
+  },
+  {
+    id: 'balanced',
+    label: 'Balanced',
+    description: 'A mix of stocks, funds, and bonds — growth with a cushion.',
+  },
+  {
+    id: 'aggressive',
+    label: 'Aggressive',
+    description: 'Stock- and crypto-heavy — higher growth potential, bigger swings.',
+  },
 ];
+
+type TimeHorizonId = 'short' | 'medium' | 'long';
+
+const HORIZON_OPTIONS: Array<{ id: TimeHorizonId; label: string; description: string }> = [
+  { id: 'short', label: 'Short', description: 'Exiting within 5 years — fast movers over slow compounders.' },
+  { id: 'medium', label: 'Medium', description: 'A 5 to 20 year plan — growth with diversification.' },
+  { id: 'long', label: 'Long', description: '20+ years — let diversified holdings compound.' },
+];
+
+const mapStockResponse = (stock: any, rank?: number): Stock => ({
+  stock_id: stock.stock_id,
+  symbol: stock.symbol,
+  company: stock.company,
+  price: stock.price,
+  sector: stock.sector || 'N/A',
+  sub_sector: stock.sub_sector || 'N/A',
+  change: stock.change ?? 0,
+  changePercent: stock.change_pct ?? 0,
+  assetClass: stock.asset_class ?? 'equity',
+  expenseRatio: stock.expense_ratio ?? null,
+  yieldPct: stock.yield_pct ?? null,
+  duration: stock.duration ?? null,
+  category: stock.category ?? null,
+  mlScore: typeof stock.ml_score === 'number' ? stock.ml_score : undefined,
+  rank,
+});
 
 const Dashboard: React.FC = () => {
   const { user } = useAuth();
-  
+  const { showToast } = useToast();
+
   const [isSearchModalOpen, setSearchModalOpen] = useState(false);
   const [searchResults, setSearchResults] = useState<Stock[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [popularStocks, setPopularStocks] = useState<Stock[]>([]);
-  const [popularLoading, setPopularLoading] = useState(false);
+  const [popularLoading, setPopularLoading] = useState(true);
   const [popularError, setPopularError] = useState<string | null>(null);
+  const [recommendedStocks, setRecommendedStocks] = useState<Stock[]>([]);
+  const [recommendedLoading, setRecommendedLoading] = useState(true);
+  const [recommendedError, setRecommendedError] = useState<string | null>(null);
+  const [riskProfile, setRiskProfile] = useState<RiskProfileId>('balanced');
+  const [timeHorizon, setTimeHorizon] = useState<TimeHorizonId>('medium');
   const [selectedStock, setSelectedStock] = useState<Stock | null>(null);
   const [selectedStockId, setSelectedStockId] = useState<number | null>(null);
   const [isHoldingModalOpen, setHoldingModalOpen] = useState(false);
-  const API_BASE = process.env.REACT_APP_API_URL || 'http://127.0.0.1:5001';
+  const [modalChartData, setModalChartData] = useState<PerformancePoint[]>([]);
+  const [watchedIds, setWatchedIds] = useState<Set<number>>(new Set());
+  const [assetTab, setAssetTab] = useState<AssetClassTabId>('all');
 
-  // Require authentication - redirect to login if no user
-  useEffect(() => {
-    if (!user) {
-      window.location.href = '/login';
-    }
-  }, [user]);
-  
   const userId = user?.id || 0;
-
-  const stockPerformance: Record<string, PerformancePoint[]> = useMemo(
-    () => ({
-      AAPL: [
-        { label: 'Jan', value: 7800 },
-        { label: 'Feb', value: 8120 },
-        { label: 'Mar', value: 7950 },
-        { label: 'Apr', value: 8280 },
-        { label: 'May', value: 8475 },
-        { label: 'Jun', value: 8620 },
-        { label: 'Jul', value: 8790 },
-        { label: 'Aug', value: 8970 }
-      ],
-      MSFT: [
-        { label: 'Jan', value: 12800 },
-        { label: 'Feb', value: 13250 },
-        { label: 'Mar', value: 13100 },
-        { label: 'Apr', value: 13680 },
-        { label: 'May', value: 13820 },
-        { label: 'Jun', value: 14040 },
-        { label: 'Jul', value: 14300 },
-        { label: 'Aug', value: 14450 }
-      ],
-      NVDA: [
-        { label: 'Jan', value: 14200 },
-        { label: 'Feb', value: 14950 },
-        { label: 'Mar', value: 15120 },
-        { label: 'Apr', value: 15480 },
-        { label: 'May', value: 15810 },
-        { label: 'Jun', value: 16150 },
-        { label: 'Jul', value: 16580 },
-        { label: 'Aug', value: 16840 }
-      ],
-      AMZN: [
-        { label: 'Jan', value: 7120 },
-        { label: 'Feb', value: 7280 },
-        { label: 'Mar', value: 7220 },
-        { label: 'Apr', value: 7440 },
-        { label: 'May', value: 7560 },
-        { label: 'Jun', value: 7690 },
-        { label: 'Jul', value: 7780 },
-        { label: 'Aug', value: 7850 }
-      ]
-    }),
-    []
-  );
-
-  const fallbackPerformance = (value: number): PerformancePoint[] => {
-    const base = value * 0.9;
-    return ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun'].map((label, idx) => ({
-      label,
-      value: Math.round(base + (value - base) * (idx / 5))
-    }));
-  };
+  const activeTab = ASSET_CLASS_TABS.find((t) => t.id === assetTab) ?? ASSET_CLASS_TABS[0];
+  const assetClassParam = activeTab.apiValue || undefined;
+  const nounPlural = `${activeTab.noun}s`;
+  const nounTitle = `${activeTab.noun[0].toUpperCase()}${activeTab.noun.slice(1)}s`;
 
   const holdingFromStock = (stock: Stock): Holding => ({
     symbol: stock.symbol,
     company: stock.company,
     shares: 0,
-    value: stock.price,
-    growthPercent: stock.changePercent
+    value: 0,
+    growthPercent: stock.changePercent,
+    stock_id: stock.stock_id,
   });
 
-  const modalChartData = useMemo<PerformancePoint[]>(() => {
-    if (!selectedStock) return [];
-    return stockPerformance[selectedStock.symbol] || fallbackPerformance(selectedStock.price);
-  }, [selectedStock, stockPerformance]);
+  const fetchPopular = useCallback(async () => {
+    setPopularLoading(true);
+    setPopularError(null);
+    try {
+      const response = await apiClient.get('/popular', {
+        params: { limit: 6, asset_class: assetClassParam },
+      });
+      setPopularStocks((response.data ?? []).map((s: any) => mapStockResponse(s)));
+    } catch (error) {
+      console.error('Failed to load popular stocks', error);
+      setPopularError(`Could not load popular ${nounPlural}.`);
+      setPopularStocks([]);
+    } finally {
+      setPopularLoading(false);
+    }
+  }, [assetClassParam, nounPlural]);
+
+  // Recommendations span every asset class (mix set by the risk profile and
+  // time horizon), so they don't follow the asset-class tabs.
+  const fetchRecommendations = useCallback(async () => {
+    setRecommendedLoading(true);
+    setRecommendedError(null);
+    try {
+      const response = await apiClient.get('/recommendations', {
+        params: { limit: 10, risk: riskProfile, horizon: timeHorizon },
+      });
+      setRecommendedStocks(
+        (response.data ?? []).map((s: any, idx: number) =>
+          mapStockResponse(s, typeof s.composite_score === 'number' ? idx + 1 : undefined)
+        )
+      );
+    } catch (error) {
+      console.error('Failed to load recommended investments', error);
+      setRecommendedError('Could not load recommended investments.');
+      setRecommendedStocks([]);
+    } finally {
+      setRecommendedLoading(false);
+    }
+  }, [riskProfile, timeHorizon]);
+
+  const fetchWatchlist = useCallback(async () => {
+    try {
+      const stocks = await getWatchlist();
+      setWatchedIds(new Set(stocks.map((s) => s.stock_id)));
+    } catch (error) {
+      console.error('Failed to load watchlist', error);
+    }
+  }, []);
 
   useEffect(() => {
-    const fetchPopular = async () => {
-      setPopularLoading(true);
-      setPopularError(null);
-      try {
-        const response = await axios.get(`${API_BASE}/popular`, {
-          params: { limit: 6 }
-        });
-        const changeFallbacks = [225.49, 1.74, -2.24, 5.72, 0.12, 1.57];
-        const changePercentFallbacks = [3.15, 0.77, -1.09, 0.64, 1.69, 4.52];
-        const mapped = (response.data ?? []).map((stock: any, idx: number) => ({
-          symbol: stock.symbol,
-          company: stock.company,
-          price: stock.price,
-          sector: stock.sector || 'N/A',
-          sub_sector: stock.sub_sector || 'N/A',
-          change:
-            typeof stock.change === 'number' && stock.change !== 0
-              ? stock.change
-              : changeFallbacks[idx % changeFallbacks.length],
-          changePercent:
-            typeof stock.changePercent === 'number' && stock.changePercent !== 0
-              ? stock.changePercent
-              : changePercentFallbacks[idx % changePercentFallbacks.length]
-        }));
-        setPopularStocks(mapped.slice(0, 6));
-      } catch (error) {
-        console.error('Failed to load popular stocks', error);
-        setPopularError('Could not load popular stocks.');
-        setPopularStocks([]);
-      } finally {
-        setPopularLoading(false);
-      }
-    };
-
     fetchPopular();
-  }, [API_BASE]);
+    fetchWatchlist();
+  }, [fetchPopular, fetchWatchlist]);
+
+  useEffect(() => {
+    fetchRecommendations();
+  }, [fetchRecommendations]);
 
   const handleSearch = async (searchText: string, filters: FilterValues) => {
-    // Open the modal immediately
     setSearchModalOpen(true);
-
-    console.log('Search filters:', filters);
+    setIsSearching(true);
+    setSearchError(null);
 
     try {
       const payload = {
@@ -169,79 +173,57 @@ const Dashboard: React.FC = () => {
           min_price: filters.activeFilters.price ? filters.min_price : 0,
           max_price: filters.activeFilters.price ? filters.max_price : 0,
           sector: filters.activeFilters.sector ? filters.sector.join(',') : '',
-          sub_sector: filters.activeFilters.subSector ? filters.sub_sector.join(',') : ''
+          sub_sector: filters.activeFilters.subSector ? filters.sub_sector.join(',') : '',
+          asset_class: assetClassParam ?? ''
         }
       };
 
-      console.log('Search payload:', payload);
-
-      const response = await axios.post(`${API_BASE}/search`, payload);
-
-      console.log('Search results:', response.data);
-
-      // Transform the response data to match StockCardProps format
-      const transformedResults: Stock[] = (response.data ?? []).map((stock: any) => ({
-        symbol: stock.symbol,
-        company: stock.company,
-        price: stock.price,
-        sector: stock.sector,
-        sub_sector: stock.sub_sector,
-        change: stock.change ?? 0,
-        changePercent: stock.changePercent ?? 0
-      }));
-
-      // Filter results to only include stocks that match the search text
-      const searchLower = searchText.toLowerCase().trim();
-      const filteredResults = searchLower.length > 0 
-        ? transformedResults.filter(stock => 
-            stock.symbol.toLowerCase().includes(searchLower) ||
-            stock.company.toLowerCase().includes(searchLower)
-          )
-        : transformedResults;
-
-      // Sort results: prioritize stocks where symbol or company STARTS with search text
-      const sortedResults = filteredResults.sort((a, b) => {
-        const aSymbolStarts = a.symbol.toLowerCase().startsWith(searchLower);
-        const aCompanyStarts = a.company.toLowerCase().startsWith(searchLower);
-        const bSymbolStarts = b.symbol.toLowerCase().startsWith(searchLower);
-        const bCompanyStarts = b.company.toLowerCase().startsWith(searchLower);
-        
-        // Prioritize symbol starts over company starts
-        if (aSymbolStarts && !bSymbolStarts) return -1;
-        if (bSymbolStarts && !aSymbolStarts) return 1;
-        if (aCompanyStarts && !bCompanyStarts) return -1;
-        if (bCompanyStarts && !aCompanyStarts) return 1;
-        
-        // If both or neither start with search, sort alphabetically by symbol
-        return a.symbol.localeCompare(b.symbol);
-      });
-
-      setSearchResults(sortedResults);
+      // Backend handles text matching, filtering, and relevance ordering
+      const response = await apiClient.post('/search', payload);
+      setSearchResults((response.data ?? []).map((s: any) => mapStockResponse(s)));
     } catch (error) {
       console.error('Search failed:', error);
-      setSearchResults([]); // Clear results on error
+      setSearchError('Search failed. Please try again.');
+      setSearchResults([]);
+    } finally {
+      setIsSearching(false);
     }
   };
 
   const handleSelectStock = async (stock: Stock) => {
     setSearchModalOpen(false);
     setSelectedStock(stock);
-    
-    try {
-      const stockDetails = await getStockBySymbol(stock.symbol);
-      setSelectedStockId(stockDetails.stock_id);
-    } catch (error) {
-      console.error('Failed to fetch stock details:', error);
-      setSelectedStockId(null);
-    }
-    
     setHoldingModalOpen(true);
+    setModalChartData([]);
+
+    if (stock.stock_id) {
+      setSelectedStockId(stock.stock_id);
+    } else {
+      try {
+        const stockDetails = await getStockBySymbol(stock.symbol);
+        setSelectedStockId(stockDetails.stock_id);
+      } catch (error) {
+        console.error('Failed to fetch stock details:', error);
+        setSelectedStockId(null);
+      }
+    }
+
+    const history = await getStockPriceHistory(stock.symbol);
+    setModalChartData(
+      history.map((p) => ({
+        label: new Date(p.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+        value: p.close,
+      }))
+    );
   };
 
   const handleBuyStock = async (stockId: number, quantity: number) => {
     try {
       await processTransaction(userId, stockId, 'buy', quantity);
+      showToast(`Bought ${quantity} share${quantity === 1 ? '' : 's'}`, 'success');
+      fetchPopular();
     } catch (error: any) {
+      showToast(error.message || 'Purchase failed', 'error');
       throw error;
     }
   };
@@ -249,30 +231,167 @@ const Dashboard: React.FC = () => {
   const handleSellStock = async (stockId: number, quantity: number) => {
     try {
       await processTransaction(userId, stockId, 'sell', quantity);
+      showToast(`Sold ${quantity} share${quantity === 1 ? '' : 's'}`, 'success');
+      fetchPopular();
     } catch (error: any) {
+      showToast(error.message || 'Sale failed', 'error');
       throw error;
     }
   };
+
+  const handleToggleWatch = async (stock: Stock) => {
+    const stockId = stock.stock_id;
+    if (!stockId) return;
+
+    try {
+      if (watchedIds.has(stockId)) {
+        await removeFromWatchlist(stockId);
+        setWatchedIds((prev) => {
+          const next = new Set(prev);
+          next.delete(stockId);
+          return next;
+        });
+        showToast(`${stock.symbol} removed from watchlist`, 'success');
+      } else {
+        await addToWatchlist(stockId);
+        setWatchedIds((prev) => new Set(prev).add(stockId));
+        showToast(`${stock.symbol} added to watchlist`, 'success');
+      }
+    } catch (error) {
+      console.error('Failed to update watchlist', error);
+      showToast('Failed to update watchlist', 'error');
+    }
+  };
+
+  const withWatchState = useCallback(
+    (stocks: Stock[]) =>
+      stocks.map((s) => ({ ...s, isWatched: s.stock_id ? watchedIds.has(s.stock_id) : false })),
+    [watchedIds]
+  );
+
+  const popularWithWatch = useMemo(() => withWatchState(popularStocks), [withWatchState, popularStocks]);
+  const recommendedWithWatch = useMemo(() => withWatchState(recommendedStocks), [withWatchState, recommendedStocks]);
+  const activeRisk = RISK_OPTIONS.find((o) => o.id === riskProfile) ?? RISK_OPTIONS[1];
+  const activeHorizon = HORIZON_OPTIONS.find((o) => o.id === timeHorizon) ?? HORIZON_OPTIONS[1];
 
   return (
     <div className="dashboard">
       <TopNav />
       <main className="dashboard__content">
         <section className="dashboard__hero">
-          <h1 className="dashboard__title">Search Stocks</h1>
+          <h1 className="dashboard__title">Search the Market</h1>
           <p className="dashboard__subtitle">
-            Find real-time stock prices, trends, and market data.
+            Find real-time prices, trends, and market data across stocks, funds, bonds, and alternatives.
           </p>
           <SearchBar onSubmit={handleSearch} />
         </section>
 
+        <div className="dashboard__asset-tabs" role="tablist" aria-label="Filter by asset class">
+          {ASSET_CLASS_TABS.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={assetTab === tab.id}
+              className={`dashboard__asset-tab ${
+                assetTab === tab.id ? 'dashboard__asset-tab--active' : ''
+              }`}
+              onClick={() => setAssetTab(tab.id)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
         <section className="dashboard__section--with-meta">
-          <StockSection title="Popular Stocks" stocks={popularStocks} onSelectStock={handleSelectStock} />
-          {popularLoading && <p className="dashboard__meta">Loading popular stocks...</p>}
-          {popularError && <p className="dashboard__meta dashboard__meta--error">{popularError}</p>}
+          {popularLoading ? (
+            <p className="dashboard__meta">Loading popular {nounPlural}...</p>
+          ) : popularError ? (
+            <div className="dashboard__meta dashboard__meta--error">
+              <span>{popularError}</span>{' '}
+              <button type="button" className="dashboard__retry" onClick={fetchPopular}>
+                Retry
+              </button>
+            </div>
+          ) : popularStocks.length === 0 ? (
+            <p className="dashboard__meta">No trading activity yet. Search {nounPlural} to make your first trade.</p>
+          ) : (
+            <StockSection
+              title={`Popular ${nounTitle}`}
+              noun={activeTab.noun}
+              stocks={popularWithWatch}
+              onSelectStock={handleSelectStock}
+              onToggleWatch={handleToggleWatch}
+            />
+          )}
         </section>
 
-        <StockSection title="Top 10 Stocks by Score" stocks={topScoreStocks} onSelectStock={handleSelectStock} />
+        <section className="dashboard__section--with-meta">
+          <div className="dashboard__picker-row">
+            <div className="dashboard__risk-picker">
+              <span className="dashboard__risk-label" id="risk-profile-label">
+                Risk profile
+              </span>
+              <div className="dashboard__risk-options" role="radiogroup" aria-labelledby="risk-profile-label">
+                {RISK_OPTIONS.map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={riskProfile === option.id}
+                    className={`dashboard__risk-option ${
+                      riskProfile === option.id ? 'dashboard__risk-option--active' : ''
+                    }`}
+                    onClick={() => setRiskProfile(option.id)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+              <p className="dashboard__risk-description">{activeRisk.description}</p>
+            </div>
+            <div className="dashboard__risk-picker">
+              <span className="dashboard__risk-label" id="time-horizon-label">
+                Time horizon
+              </span>
+              <div className="dashboard__risk-options" role="radiogroup" aria-labelledby="time-horizon-label">
+                {HORIZON_OPTIONS.map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={timeHorizon === option.id}
+                    className={`dashboard__risk-option ${
+                      timeHorizon === option.id ? 'dashboard__risk-option--active' : ''
+                    }`}
+                    onClick={() => setTimeHorizon(option.id)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+              <p className="dashboard__risk-description">{activeHorizon.description}</p>
+            </div>
+          </div>
+          {recommendedLoading ? (
+            <p className="dashboard__meta">Loading recommended investments...</p>
+          ) : recommendedError ? (
+            <div className="dashboard__meta dashboard__meta--error">
+              <span>{recommendedError}</span>{' '}
+              <button type="button" className="dashboard__retry" onClick={fetchRecommendations}>
+                Retry
+              </button>
+            </div>
+          ) : (
+            <StockSection
+              title="Recommended Investments"
+              noun="investment"
+              stocks={recommendedWithWatch}
+              onSelectStock={handleSelectStock}
+              onToggleWatch={handleToggleWatch}
+            />
+          )}
+        </section>
 
         <ModalContainer
           title="Search Results"
@@ -280,6 +399,8 @@ const Dashboard: React.FC = () => {
           onClose={() => setSearchModalOpen(false)}
           stocks={searchResults}
           onSelectStock={handleSelectStock}
+          isLoading={isSearching}
+          error={searchError}
         >
         </ModalContainer>
       </main>
@@ -294,6 +415,12 @@ const Dashboard: React.FC = () => {
         isInHoldings={false}
         currentPrice={selectedStock?.price}
         stockId={selectedStockId || undefined}
+        sector={selectedStock?.sector}
+        dayChange={selectedStock?.change}
+        dayChangePercent={selectedStock?.changePercent}
+        mlScore={selectedStock?.mlScore}
+        isWatched={selectedStockId ? watchedIds.has(selectedStockId) : false}
+        onToggleWatch={selectedStock ? () => handleToggleWatch({ ...selectedStock, stock_id: selectedStockId ?? selectedStock.stock_id }) : undefined}
       />
     </div>
   );

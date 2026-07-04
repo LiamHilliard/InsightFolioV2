@@ -1,0 +1,37 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "frontend",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["start"],
+      "cwd": "frontend",
+      "port": 3000,
+      "autoPort": false
+    },
+    {
+      "name": "backend",
+      "runtimeExecutable": "../venv/bin/python",
+      "runtimeArgs": ["run.py"],
+      "cwd": "backend/flask_app",
+      "port": 5001,
+      "autoPort": false
+    },
+    {
+      "name": "backend-preview",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": ["-c", "PORT=5002 SQLALCHEMY_DATABASE_URI=sqlite:////private/tmp/claude-501/-Users-liamhilliard-projects-InsightFolioV2/60bfdad0-f754-412b-937e-8c51083cd47f/scratchpad/preview.db ../venv/bin/python run.py"],
+      "cwd": "backend/flask_app",
+      "port": 5002,
+      "autoPort": false
+    },
+    {
+      "name": "frontend-preview",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": ["-c", "PORT=3105 BROWSER=none REACT_APP_API_URL=http://127.0.0.1:5002 npm start"],
+      "cwd": "frontend",
+      "port": 3105,
+      "autoPort": false
+    }
+  ]
+}

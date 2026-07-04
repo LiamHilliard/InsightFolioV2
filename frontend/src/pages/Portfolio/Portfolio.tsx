@@ -1,19 +1,22 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import TopNav from '../../components/layout/TopNav';
 import BalanceSection, { PerformancePoint, TimeFilter } from '../../components/portfolio/BalanceSection';
 import HoldingsSection, { Holding } from '../../components/portfolio/HoldingsSection';
+import TransactionHistory from '../../components/portfolio/TransactionHistory';
 import HoldingDetailModal from '../../components/portfolio/HoldingDetailModal';
-import { getUserHoldings, processTransaction, getUserAccount, getPortfolioHistory } from '../../services/transactionService';
+import { getUserHoldings, processTransaction, getUserAccount, getPortfolioHistory, getTransactionHistory, getStockPriceHistory, TransactionHistoryItem } from '../../services/transactionService';
+import { getWatchlist, addToWatchlist, removeFromWatchlist } from '../../services/watchlistService';
 import { useAuth } from '../../contexts/AuthContext';
+import { useToast } from '../../contexts/ToastContext';
 import './Portfolio.css';
 
-// Filter historical data based on time range
+// Filter historical data to points on/after the cutoff for the selected range
 const filterHistoricalData = (data: PerformancePoint[], filter: TimeFilter): PerformancePoint[] => {
   if (data.length === 0) return data;
-  
+
   const now = new Date();
   let cutoffDate: Date;
-  
+
   switch (filter) {
     case '3D':
       cutoffDate = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000);
@@ -25,255 +28,146 @@ const filterHistoricalData = (data: PerformancePoint[], filter: TimeFilter): Per
       cutoffDate = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
       break;
     case 'YTD':
-      cutoffDate = new Date(now.getFullYear(), 0, 1); // January 1st of current year
+      cutoffDate = new Date(now.getFullYear(), 0, 1);
       break;
     default:
       return data;
   }
-  
-  // Filter data points that are after the cutoff date
-  // Since labels are formatted like "Jan 15", we need to work backwards from the end
-  const daysToShow = filter === '3D' ? 3 : filter === '1W' ? 7 : filter === '1M' ? 30 : data.length;
-  return data.slice(-daysToShow);
+
+  return data.filter((point) => point.date && new Date(point.date) >= cutoffDate);
 };
 
-const portfolioPerformance: PerformancePoint[] = [
-  { label: 'Jan', value: 51000 },
-  { label: 'Feb', value: 52800 },
-  { label: 'Mar', value: 51900 },
-  { label: 'Apr', value: 54200 },
-  { label: 'May', value: 55650 },
-  { label: 'Jun', value: 56300 },
-  { label: 'Jul', value: 57550 },
-  { label: 'Aug', value: 59020 },
-  { label: 'Sep', value: 58400 },
-  { label: 'Oct', value: 59780 },
-  { label: 'Nov', value: 61210 },
-  { label: 'Dec', value: 62810 }
-];
+// Transform backend holdings into the frontend Holding shape
+const transformHoldings = (holdingsData: any[]): Holding[] =>
+  holdingsData.map((h: any) => {
+    const quantity = h.quantity || 0;
+    const currentPrice = h.stock_price || 0;
+    const purchasePrice = h.purchase_price || currentPrice;
 
-const holdingPerformance: Record<string, PerformancePoint[]> = {
-  AAPL: [
-    { label: 'Jan', value: 7800 },
-    { label: 'Feb', value: 8120 },
-    { label: 'Mar', value: 7950 },
-    { label: 'Apr', value: 8280 },
-    { label: 'May', value: 8475 },
-    { label: 'Jun', value: 8620 },
-    { label: 'Jul', value: 8790 },
-    { label: 'Aug', value: 8970 }
-  ],
-  MSFT: [
-    { label: 'Jan', value: 12800 },
-    { label: 'Feb', value: 13250 },
-    { label: 'Mar', value: 13100 },
-    { label: 'Apr', value: 13680 },
-    { label: 'May', value: 13820 },
-    { label: 'Jun', value: 14040 },
-    { label: 'Jul', value: 14300 },
-    { label: 'Aug', value: 14450 }
-  ],
-  NVDA: [
-    { label: 'Jan', value: 14200 },
-    { label: 'Feb', value: 14950 },
-    { label: 'Mar', value: 15120 },
-    { label: 'Apr', value: 15480 },
-    { label: 'May', value: 15810 },
-    { label: 'Jun', value: 16150 },
-    { label: 'Jul', value: 16580 },
-    { label: 'Aug', value: 16840 }
-  ],
-  AMZN: [
-    { label: 'Jan', value: 7120 },
-    { label: 'Feb', value: 7280 },
-    { label: 'Mar', value: 7220 },
-    { label: 'Apr', value: 7440 },
-    { label: 'May', value: 7560 },
-    { label: 'Jun', value: 7690 },
-    { label: 'Jul', value: 7780 },
-    { label: 'Aug', value: 7850 }
-  ]
-};
+    const growthPercent = purchasePrice > 0
+      ? ((currentPrice - purchasePrice) / purchasePrice) * 100
+      : 0;
+
+    return {
+      symbol: h.stock_symbol || '',
+      company: h.stock_company || h.stock_symbol || '',
+      shares: quantity,
+      value: currentPrice * quantity,
+      growthPercent,
+      stock_id: h.stock_id
+    };
+  });
+
+const toChartPoint = (point: { date: string; value: number }): PerformancePoint => ({
+  label: new Date(point.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+  value: point.value,
+  date: point.date
+});
 
 const Portfolio: React.FC = () => {
   const { user } = useAuth();
-  
+  const { showToast } = useToast();
+
   const [holdings, setHoldings] = useState<Holding[]>([]);
   const [selectedHolding, setSelectedHolding] = useState<Holding | null>(null);
   const [isModalOpen, setModalOpen] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [accountBalance, setAccountBalance] = useState(0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [cashBalance, setCashBalance] = useState(0);
   const [holdingsValue, setHoldingsValue] = useState(0);
   const [portfolioHistory, setPortfolioHistory] = useState<PerformancePoint[]>([]);
+  const [transactions, setTransactions] = useState<TransactionHistoryItem[]>([]);
   const [timeFilter, setTimeFilter] = useState<TimeFilter>('YTD');
+  const [watchedIds, setWatchedIds] = useState<Set<number>>(new Set());
 
-  // Require authentication - redirect to login if no user
-  useEffect(() => {
-    if (!user) {
-      window.location.href = '/login';
-    }
-  }, [user]);
-  
   const userId = user?.id || 0;
 
-  // Fetch holdings from backend
+  const fetchPortfolioData = useCallback(async () => {
+    const [holdingsData, account, history, txnData] = await Promise.all([
+      getUserHoldings(userId),
+      getUserAccount(userId),
+      getPortfolioHistory(userId),
+      getTransactionHistory()
+    ]);
+
+    setHoldings(transformHoldings(holdingsData));
+    setCashBalance(account.cashBalance);
+    setHoldingsValue(account.holdingsValue);
+    setPortfolioHistory(history.map(toChartPoint));
+    setTransactions(txnData);
+  }, [userId]);
+
   useEffect(() => {
-    if (!user || userId === 0) return;
-    
-    const fetchHoldings = async () => {
+    if (userId === 0) return;
+
+    const initialLoad = async () => {
       setLoading(true);
+      setLoadError(null);
       try {
-        const holdingsData = await getUserHoldings(userId);
-        
-        // Transform backend holdings to match frontend Holding type
-        const transformedHoldings: Holding[] = holdingsData.map((h: any) => {
-          const symbol = h.stock_symbol || '';
-          const company = h.stock_company || symbol;
-          const quantity = h.quantity || 0;
-          const currentPrice = h.stock_price || 0;
-          const purchasePrice = h.purchase_price || h.cost_basis || h.average_cost || currentPrice;
-          
-          // Calculate growth percentage: ((current - purchase) / purchase) * 100
-          const growthPercent = purchasePrice > 0 
-            ? ((currentPrice - purchasePrice) / purchasePrice) * 100 
-            : 0;
-          
-          return {
-            symbol,
-            company,
-            shares: quantity,
-            value: currentPrice * quantity,
-            growthPercent,
-            stock_id: h.stock_id
-          };
-        });
-        
-        setHoldings(transformedHoldings);
+        await fetchPortfolioData();
       } catch (error) {
-        console.error('Failed to load holdings:', error);
+        console.error('Failed to load portfolio:', error);
+        setLoadError('Could not load your portfolio.');
       } finally {
         setLoading(false);
       }
     };
 
-    const fetchAccount = async () => {
-      try {
-        const account = await getUserAccount(userId);
-        setAccountBalance(account.account_balance);
-        setHoldingsValue(account.balance);
-      } catch (error) {
-        console.error('Failed to load account:', error);
-      }
-    };
+    initialLoad();
+    getWatchlist()
+      .then((stocks) => setWatchedIds(new Set(stocks.map((s) => s.stock_id))))
+      .catch((error) => console.error('Failed to load watchlist', error));
+  }, [userId, fetchPortfolioData]);
 
-    const fetchHistory = async () => {
-      try {
-        const history = await getPortfolioHistory(userId);
-        // Transform backend date/value format to label/value for chart
-        const chartData: PerformancePoint[] = history.map((point) => ({
-          label: new Date(point.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
-          value: point.value
-        }));
-        setPortfolioHistory(chartData);
-      } catch (error) {
-        console.error('Failed to load portfolio history:', error);
-      }
-    };
-
-    fetchHoldings();
-    fetchAccount();
-    fetchHistory();
-  }, [user, userId]);
-
-  const refreshHoldings = async () => {
+  const refreshPortfolio = async () => {
     try {
-      const holdingsData = await getUserHoldings(userId);
-      const transformedHoldings: Holding[] = holdingsData.map((h: any) => {
-        const symbol = h.stock_symbol || '';
-        const company = h.stock_company || symbol;
-        const quantity = h.quantity || 0;
-        const currentPrice = h.stock_price || 0;
-        const purchasePrice = h.purchase_price || h.cost_basis || h.average_cost || currentPrice;
-        
-        const growthPercent = purchasePrice > 0 
-          ? ((currentPrice - purchasePrice) / purchasePrice) * 100 
-          : 0;
-        
-        return {
-          symbol,
-          company,
-          shares: quantity,
-          value: currentPrice * quantity,
-          growthPercent,
-          stock_id: h.stock_id
-        };
-      });
-      setHoldings(transformedHoldings);
-
-      const account = await getUserAccount(userId);
-      setAccountBalance(account.account_balance);
-      setHoldingsValue(account.balance);
-
-      // Refresh portfolio history graph
-      const history = await getPortfolioHistory(userId);
-      const chartData: PerformancePoint[] = history.map((point) => ({
-        label: new Date(point.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
-        value: point.value
-      }));
-      setPortfolioHistory(chartData);
+      await fetchPortfolioData();
     } catch (error) {
-      console.error('Failed to refresh holdings:', error);
+      console.error('Failed to refresh portfolio:', error);
     }
   };
 
-  // portfolioValue is calculated from backend holdingsValue + accountBalance
-  const portfolioValue = useMemo(
-    () => holdingsValue + accountBalance,
-    [holdingsValue, accountBalance]
-  );
   const totalShares = useMemo(() => holdings.reduce((sum, h) => sum + h.shares, 0), [holdings]);
-  
+
   // Filter performance data based on selected time filter
   const filteredPerformance = useMemo(
     () => filterHistoricalData(portfolioHistory, timeFilter),
     [portfolioHistory, timeFilter]
   );
-  
-  // Calculate portfolio growth based on filtered time range
+
+  // Portfolio growth over the filtered time range
   const portfolioGrowth = useMemo(() => {
     if (filteredPerformance.length < 2) return 0;
-    
+
     const startValue = filteredPerformance[0].value;
     const endValue = filteredPerformance[filteredPerformance.length - 1].value;
-    
+
     if (startValue === 0) return 0;
     return ((endValue - startValue) / startValue) * 100;
   }, [filteredPerformance]);
-  
-  // Calculate individual holding growth based on filtered time range
-  const holdingsWithFilteredGrowth = useMemo(() => {
-    return holdings.map(holding => {
-      // For now, use the same growth percentage from purchase price
-      // In the future, this could be enhanced to calculate growth from the filter start date
-      return holding;
-    });
-  }, [holdings]);
 
-  const modalChartData = useMemo<PerformancePoint[]>(() => {
-    if (!selectedHolding) return [];
-    return holdingPerformance[selectedHolding.symbol] || [];
-  }, [selectedHolding]);
+  const [modalChartData, setModalChartData] = useState<PerformancePoint[]>([]);
 
-  const handleSelectHolding = (holding: Holding) => {
+  const handleSelectHolding = async (holding: Holding) => {
     setSelectedHolding(holding);
     setModalOpen(true);
+    setModalChartData([]);
+
+    const history = await getStockPriceHistory(holding.symbol);
+    setModalChartData(history.map((p) => ({
+      label: new Date(p.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+      value: p.close,
+      date: p.date
+    })));
   };
 
   const handleBuyStock = async (stockId: number, quantity: number) => {
     try {
       await processTransaction(userId, stockId, 'buy', quantity);
-      await refreshHoldings();
+      showToast(`Bought ${quantity} share${quantity === 1 ? '' : 's'}`, 'success');
+      await refreshPortfolio();
     } catch (error: any) {
+      showToast(error.message || 'Purchase failed', 'error');
       throw error;
     }
   };
@@ -281,9 +175,33 @@ const Portfolio: React.FC = () => {
   const handleSellStock = async (stockId: number, quantity: number) => {
     try {
       await processTransaction(userId, stockId, 'sell', quantity);
-      await refreshHoldings();
+      showToast(`Sold ${quantity} share${quantity === 1 ? '' : 's'}`, 'success');
+      await refreshPortfolio();
     } catch (error: any) {
+      showToast(error.message || 'Sale failed', 'error');
       throw error;
+    }
+  };
+
+  const handleToggleWatch = async (stockId?: number, symbol?: string) => {
+    if (!stockId) return;
+    try {
+      if (watchedIds.has(stockId)) {
+        await removeFromWatchlist(stockId);
+        setWatchedIds((prev) => {
+          const next = new Set(prev);
+          next.delete(stockId);
+          return next;
+        });
+        showToast(`${symbol || 'Stock'} removed from watchlist`, 'success');
+      } else {
+        await addToWatchlist(stockId);
+        setWatchedIds((prev) => new Set(prev).add(stockId));
+        showToast(`${symbol || 'Stock'} added to watchlist`, 'success');
+      }
+    } catch (error) {
+      console.error('Failed to update watchlist', error);
+      showToast('Failed to update watchlist', 'error');
     }
   };
 
@@ -295,6 +213,23 @@ const Portfolio: React.FC = () => {
           <div style={{ textAlign: 'center', padding: '3rem', color: '#206f27' }}>
             <p>Loading portfolio...</p>
           </div>
+        ) : loadError ? (
+          <div style={{ textAlign: 'center', padding: '3rem', color: '#d64545' }}>
+            <p>{loadError}</p>
+            <button
+              type="button"
+              className="dashboard__retry"
+              onClick={() => {
+                setLoading(true);
+                setLoadError(null);
+                fetchPortfolioData()
+                  .catch(() => setLoadError('Could not load your portfolio.'))
+                  .finally(() => setLoading(false));
+              }}
+            >
+              Retry
+            </button>
+          </div>
         ) : (
           <>
             <BalanceSection
@@ -302,12 +237,23 @@ const Portfolio: React.FC = () => {
               growthPercent={portfolioGrowth}
               holdingsCount={holdings.length}
               totalShares={totalShares}
-              accountBalance={accountBalance}
+              accountBalance={cashBalance}
               performance={filteredPerformance}
               onTimeFilterChange={setTimeFilter}
             />
 
-            <HoldingsSection holdings={holdingsWithFilteredGrowth} onSelect={handleSelectHolding} />
+            {holdings.length === 0 ? (
+              <section className="portfolio__list-section">
+                <h2 style={{ margin: 0 }}>Holdings</h2>
+                <p style={{ color: 'rgba(33, 34, 39, 0.65)', padding: '1rem 0' }}>
+                  No holdings yet. Search stocks on the Dashboard to make your first trade.
+                </p>
+              </section>
+            ) : (
+              <HoldingsSection holdings={holdings} onSelect={handleSelectHolding} />
+            )}
+
+            <TransactionHistory transactions={transactions} />
           </>
         )}
       </main>
@@ -322,6 +268,12 @@ const Portfolio: React.FC = () => {
         isInHoldings={true}
         currentPrice={selectedHolding ? selectedHolding.value / (selectedHolding.shares || 1) : 0}
         stockId={selectedHolding?.stock_id}
+        isWatched={selectedHolding?.stock_id ? watchedIds.has(selectedHolding.stock_id) : false}
+        onToggleWatch={
+          selectedHolding
+            ? () => handleToggleWatch(selectedHolding.stock_id, selectedHolding.symbol)
+            : undefined
+        }
       />
     </div>
   );

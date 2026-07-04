@@ -195,3 +195,67 @@
     gap: 4px;
   }
 }
+
+.portfolio-modal__header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.portfolio-modal__subtitle {
+  margin: 4px 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 0.85rem;
+  color: rgba(33, 34, 39, 0.65);
+  font-weight: 600;
+}
+
+.portfolio-modal__day-change--up {
+  color: #206f27;
+}
+
+.portfolio-modal__day-change--down {
+  color: #d64545;
+}
+
+.portfolio-modal__watch {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: none;
+  padding: 6px;
+  cursor: pointer;
+  color: rgba(33, 34, 39, 0.35);
+  border-radius: 10px;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.portfolio-modal__watch:hover {
+  color: #b8860b;
+  background-color: rgba(184, 134, 11, 0.08);
+}
+
+.portfolio-modal__watch--active {
+  color: #b8860b;
+}
+
+.portfolio-modal__watch--active svg {
+  fill: #b8860b;
+}
+
+.portfolio-modal__watch svg {
+  width: 22px;
+  height: 22px;
+}
+
+.portfolio-modal__chart-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: rgba(33, 34, 39, 0.55);
+  font-weight: 600;
+}

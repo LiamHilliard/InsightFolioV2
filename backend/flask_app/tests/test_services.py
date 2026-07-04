@@ -1,11 +1,9 @@
 from decimal import Decimal
 
-import pandas as pd
 import pytest
 
 from flask_app.app.models import Account, Holding, Stock
 from flask_app.app.services import (
-    create_market_data_from_yahoo,
     process_transaction,
     search_stocks,
     upsert_stock,
@@ -18,7 +16,6 @@ def test_upsert_user_creates_and_updates(db_session):
         username="alice",
         email="alice@example.com",
         password_plain="secret",
-        balance=10.0,
         risk_averse="yes",
     )
     db_session.commit()
@@ -28,7 +25,6 @@ def test_upsert_user_creates_and_updates(db_session):
         username="alice-renamed",
         email="alice@example.com",
         password_plain="newsecret",
-        balance=5.0,
         risk_averse="no",
     )
     db_session.commit()
@@ -36,7 +32,6 @@ def test_upsert_user_creates_and_updates(db_session):
     assert updated.user_id == created.user_id
     assert updated.username == "alice-renamed"
     assert updated.password != first_hash  # password re-hashed
-    assert float(updated.balance) == 5.0
     assert updated.risk_averse == "no"
 
 
@@ -81,7 +76,7 @@ def test_process_transaction_buy_updates_balance_and_holdings(db_session, user_f
     txn = process_transaction(user.user_id, stock.stock_id, "buy", 3)
     db_session.commit()
 
-    updated_account = Account.query.get(account.account_id)
+    updated_account = db_session.get(Account, user.user_id)
     holding = Holding.query.filter_by(user_id=user.user_id, stock_id=stock.stock_id).one()
 
     assert txn.transaction_type == "buy"
@@ -103,7 +98,7 @@ def test_process_transaction_sell_updates_balance_and_holdings(db_session, user_
     txn = process_transaction(user.user_id, stock.stock_id, "sell", 3)
     db_session.commit()
 
-    updated_account = Account.query.get(account.account_id)
+    updated_account = db_session.get(Account, user.user_id)
     updated_holding = Holding.query.filter_by(user_id=user.user_id, stock_id=stock.stock_id).one()
 
     assert txn.transaction_type == "sell"
@@ -153,38 +148,70 @@ def test_search_stocks_respects_filters(db_session):
     assert symbols == ["AAA", "AAC"]
 
 
-def test_create_market_data_from_yahoo(monkeypatch):
-    info = {
-        "regularMarketDayHigh": 12.0,
-        "regularMarketDayLow": 8.0,
-        "regularMarketPrice": 10.0,
-        "regularMarketOpen": 9.5,
-        "regularMarketVolume": 1000,
-        "floatShares": 2000,
-    }
 
-    class FakeTicker:
-        def __init__(self, symbol):
-            self.info = info
-            self.splits = pd.Series(dtype=float)
+def test_annualized_volatility_map(db_session):
+    from datetime import datetime, timedelta
+    import math
+    import statistics
 
-    monkeypatch.setattr("flask_app.app.services.yf.Ticker", lambda symbol: FakeTicker(symbol))
+    from flask_app.app.models import MarketData
+    from flask_app.app.services import _annualized_volatility_map
 
-    market_data = create_market_data_from_yahoo("abc")
-    assert market_data.instrument == "ABC"
-    assert float(market_data.vwap) == pytest.approx(10.0)
-    assert float(market_data.amount) == pytest.approx(10000.0)
-    assert float(market_data.turnover) == pytest.approx(0.5)
-    assert float(market_data.factor) == 1.0
+    closes = [100.0 + (i % 5) for i in range(40)]  # 40 closes, some movement
+    for i, close in enumerate(closes):
+        db_session.add(MarketData(
+            instrument="VOL", datetime=datetime(2024, 1, 1) + timedelta(days=i),
+            open=close, high=close, low=close, close=Decimal(str(close)), volume=100,
+        ))
+    # Too little history: omitted from the map
+    for i in range(5):
+        db_session.add(MarketData(
+            instrument="THIN", datetime=datetime(2024, 1, 1) + timedelta(days=i),
+            open=10, high=10, low=10, close=Decimal("10.0"), volume=100,
+        ))
+    db_session.commit()
+
+    vol_map = _annualized_volatility_map(["VOL", "THIN"])
+    assert "THIN" not in vol_map
+
+    ordered = list(reversed(closes))  # newest first, as the helper consumes them
+    returns = [ordered[i] / ordered[i + 1] - 1 for i in range(len(ordered) - 1)]
+    expected = statistics.pstdev(returns) * math.sqrt(252)
+    assert vol_map["VOL"] == pytest.approx(expected)
 
 
-def test_create_market_data_from_yahoo_missing_data(monkeypatch):
-    class FakeTicker:
-        def __init__(self, symbol):
-            self.info = {}
-            self.splits = pd.Series(dtype=float)
+def test_horizon_fit_prefers_matching_bond_duration(db_session):
+    from flask_app.app.services import _horizon_fit
 
-    monkeypatch.setattr("flask_app.app.services.yf.Ticker", lambda symbol: FakeTicker(symbol))
+    short_bond = Stock(symbol="SHY1", company="Short Bond", price=Decimal("50.0"),
+                       quantity=1, asset_class="bond", duration=Decimal("2.0"))
+    long_bond = Stock(symbol="TLT1", company="Long Bond", price=Decimal("50.0"),
+                      quantity=1, asset_class="bond", duration=Decimal("15.0"))
 
-    with pytest.raises(ValueError):
-        create_market_data_from_yahoo("missing")
+    assert _horizon_fit(short_bond, "short") > _horizon_fit(long_bond, "short")
+    assert _horizon_fit(long_bond, "long") > _horizon_fit(short_bond, "long")
+
+
+def test_normalizers_degenerate_to_neutral():
+    from flask_app.app.services import _min_max_normalize, _percentile_ranks
+
+    assert _min_max_normalize({}) == {}
+    assert _percentile_ranks({}) == {}
+    assert _min_max_normalize({1: 3.0, 2: 3.0}) == {1: 0.5, 2: 0.5}
+    assert _percentile_ranks({1: 3.0, 2: 3.0}) == {1: 0.5, 2: 0.5}
+    assert _percentile_ranks({1: 3.0}) == {1: 0.5}
+
+
+def test_profile_matrix_invariants():
+    from flask_app.app.services import (
+        PROFILE_MATRIX, RISK_LEVELS, TIME_HORIZONS, ASSET_CLASS_VOL_FALLBACK,
+    )
+
+    valid_classes = set(ASSET_CLASS_VOL_FALLBACK)
+    expected_keys = {(r, h) for r in RISK_LEVELS for h in TIME_HORIZONS}
+    assert set(PROFILE_MATRIX) == expected_keys
+    for (risk, _horizon), weights in PROFILE_MATRIX.items():
+        assert sum(weights.values()) == 10
+        assert set(weights) <= valid_classes
+        if risk == "conservative":
+            assert "crypto" not in weights

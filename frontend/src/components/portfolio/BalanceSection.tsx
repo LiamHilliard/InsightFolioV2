@@ -12,6 +12,8 @@ import {
 export type PerformancePoint = {
   label: string;
   value: number;
+  /** ISO date string for time-range filtering; optional for synthetic points */
+  date?: string;
 };
 
 export type TimeFilter = '3D' | '1W' | '1M' | 'YTD';
@@ -58,8 +60,11 @@ const BalanceSection: React.FC<BalanceSectionProps> = ({
       '1M': [0, Math.floor(performance.length / 3), Math.floor(performance.length * 2 / 3), -1],
       'YTD': [0, Math.floor(performance.length / 4), Math.floor(performance.length / 2), Math.floor(performance.length * 3 / 4), -1]
     };
-    
-    return indices[activeFilter].map(i => performance[i < 0 ? performance.length + i : i].label);
+
+    // Dedupe: with few data points the indices (and labels) collide,
+    // which produces duplicate recharts tick keys
+    const labels = indices[activeFilter].map(i => performance[i < 0 ? performance.length + i : i].label);
+    return Array.from(new Set(labels));
   };
 
   const getYAxisDomain = (): [number, number] => {
@@ -195,7 +200,6 @@ const BalanceSection: React.FC<BalanceSectionProps> = ({
               />
               <Tooltip
                 formatter={(val: number) => `$${val.toLocaleString()}`}
-                labelFormatter={(label) => `Month: ${label}`}
                 contentStyle={{ borderRadius: 12, border: '1px solid rgba(33, 34, 39, 0.12)' }}
               />
               <Area

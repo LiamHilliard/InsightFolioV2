@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { LogOut } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import StyledButton from '../form/StyledButton';
+import { useAuth } from '../../contexts/AuthContext';
 import './TopNav.css';
 
 type Page = 'dashboard' | 'portfolio' | 'watchlist';
@@ -9,15 +10,23 @@ type Page = 'dashboard' | 'portfolio' | 'watchlist';
 const TopNav: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
+  const { logout } = useAuth();
   const [activePage, setActivePage] = useState<Page>('dashboard');
 
   useEffect(() => {
     if (location.pathname.startsWith('/portfolio')) {
       setActivePage('portfolio');
+    } else if (location.pathname.startsWith('/watchlist')) {
+      setActivePage('watchlist');
     } else if (location.pathname.startsWith('/dashboard')) {
       setActivePage('dashboard');
     }
   }, [location.pathname]);
+
+  const handleLogout = () => {
+    logout();
+    navigate('/');
+  };
 
   return (
     <header className="top-nav">
@@ -28,27 +37,21 @@ const TopNav: React.FC = () => {
           </div>
 
           <nav className="top-nav__links" aria-label="Primary">
-            <StyledButton 
+            <StyledButton
               active={activePage === 'dashboard'}
-              onClick={() => {
-                setActivePage('dashboard');
-                navigate('/dashboard');
-              }}
+              onClick={() => navigate('/dashboard')}
             >
               Dashboard
             </StyledButton>
-            <StyledButton 
+            <StyledButton
               active={activePage === 'portfolio'}
-              onClick={() => {
-                setActivePage('portfolio');
-                navigate('/portfolio');
-              }}
+              onClick={() => navigate('/portfolio')}
             >
               Portfolio
             </StyledButton>
-            <StyledButton 
+            <StyledButton
               active={activePage === 'watchlist'}
-              onClick={() => setActivePage('watchlist')}
+              onClick={() => navigate('/watchlist')}
             >
               Watchlist
             </StyledButton>
@@ -58,7 +61,7 @@ const TopNav: React.FC = () => {
         <button
           className="top-nav__logout"
           type="button"
-          onClick={() => navigate('/')}
+          onClick={handleLogout}
         >
           <LogOut className="top-nav__logout-icon" aria-hidden="true" />
           <span>Logout</span>

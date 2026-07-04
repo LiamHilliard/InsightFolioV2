@@ -1,0 +1,9 @@
+[
+  {
+    "username": "demo",
+    "email": "demo@insightfolio.com",
+    "password": "DemoPass123!",
+    "balance": 10000.00,
+    "risk_averse": "no"
+  }
+]

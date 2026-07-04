@@ -5,3 +5,6 @@ instance/
 .venv/
 .env
 venv/
+*.db
+qlib_data/
+mlruns/
