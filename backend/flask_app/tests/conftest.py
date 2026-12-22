@@ -10,19 +10,24 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from flask_app.tests.db_guard import require_test_database
+
+# Also here, in case pytest is started somewhere that skips backend/conftest.py.
+TEST_DATABASE_URL = require_test_database()
+
 from flask_app.app import create_app
 from flask_app.app.extensions import db
 from flask_app.app.models import User
 
 
 @pytest.fixture()
-def app(tmp_path, monkeypatch):
-    """Flask app configured with a temporary SQLite database."""
-    db_path = tmp_path / "test.db"
-    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path}")
+def app(monkeypatch):
+    """Flask app on the test database named by TEST_DATABASE_URL."""
     monkeypatch.setenv("JWT_SECRET_KEY", "testing-secret")
     app = create_app()
     app.config.update({"TESTING": True})
+    # Last check before anything writes.
+    assert app.config["SQLALCHEMY_DATABASE_URI"] == TEST_DATABASE_URL
     with app.app_context():
         db.create_all()
         yield app
