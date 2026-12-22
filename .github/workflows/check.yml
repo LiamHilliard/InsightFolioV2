@@ -54,6 +54,8 @@ jobs:
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      CI: "true"
     defaults:
       run:
         working-directory: frontend
@@ -72,8 +74,12 @@ jobs:
       # warnings that would otherwise count as errors.
       - name: Build
         run: CI=false npm run build
-      - name: Frontend tests (all fail on main, do not block)
+      # App.test.tsx and FilterButton.test.tsx already fail on main (checked
+      # 2026-12-22). Any other test file blocks.
+      - name: Frontend tests
+        run: >-
+          npm test -- --watchAll=false --passWithNoTests
+          --testPathIgnorePatterns='src/App\.test\.tsx|src/components/form/FilterButton\.test\.tsx'
+      - name: Known failing frontend tests (reported, do not block)
         continue-on-error: true
-        run: npm test -- --watchAll=false
-        env:
-          CI: "true"
+        run: npm test -- --watchAll=false src/App.test.tsx src/components/form/FilterButton.test.tsx
