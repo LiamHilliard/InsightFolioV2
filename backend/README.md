@@ -52,7 +52,9 @@ The scoring workflow uses Qlib's `Alpha158` data handler and a LightGBM model to
 
 ### Running the tests
 
-The tests create and drop every table, so they refuse to run unless `TEST_DATABASE_URL` names a throwaway database: a SQLite file with `test` in its name, or a database on localhost whose name ends in `_test`.
+The tests create and drop every table, so they refuse to run unless `TEST_DATABASE_URL` names a throwaway database: a SQLite file with `test` as a separate word in its name, or a database on localhost whose name ends in `_test`.
+
+From `backend/`:
 
 ```bash
 TEST_DATABASE_URL=sqlite:////tmp/insightfolio_test.db python -m pytest

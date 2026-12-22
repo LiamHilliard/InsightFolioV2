@@ -5,11 +5,14 @@ The tests create and drop every table, so this fails closed: no
 run before anything connects.
 """
 import os
+import re
 
 import pytest
 from sqlalchemy.engine import make_url
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+# "test" as its own word, so "latest.db" and "contest.db" are refused.
+TEST_WORD = re.compile(r"(^|[_.-])test([_.-]|$)")
 
 
 def refusal_reason(url):
@@ -25,9 +28,9 @@ def refusal_reason(url):
         return "TEST_DATABASE_URL must not have ?options."
     name = parsed.database or ""
     if parsed.get_backend_name() == "sqlite":
-        if name in ("", ":memory:") or "test" in os.path.basename(name).lower():
+        if name in ("", ":memory:") or TEST_WORD.search(os.path.basename(name).lower()):
             return None
-        return "The SQLite file name must contain 'test'."
+        return "The SQLite file name needs 'test' as a separate word, like app_test.db."
     if parsed.host not in LOCAL_HOSTS:
         return "The database server must be on this machine (localhost)."
     if not name.endswith("_test"):

@@ -24,6 +24,8 @@ FAKE_PRODUCTION = "mysql+pymysql://admin:secret@db.prod.example.invalid/insightf
         "mysql+pymysql://u:p@localhost/insightfolio_test?host=db.prod.example.invalid",
         "postgresql://u:p@localhost,db.prod.example.invalid/insightfolio_test",
         "sqlite:///app.db",
+        "sqlite:////tmp/latest.db",
+        "sqlite:////tmp/contest.db",
     ],
 )
 def test_unsafe_urls_are_refused(url):
